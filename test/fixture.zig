@@ -7,6 +7,7 @@
 //!   --no-newline       end later --out and --err lines without a newline
 //!   --stdin            write "stdin: <n> bytes" for the bytes read from stdin
 //!   --cwd              write the working directory
+//!   --sleep <seconds>  flush output, then sleep for the given seconds
 //!   --hang             sleep until killed
 //!   --exit <code>      exit with the code
 const std = @import("std");
@@ -18,6 +19,7 @@ const Flag = enum {
     @"--no-newline",
     @"--stdin",
     @"--cwd",
+    @"--sleep",
     @"--hang",
     @"--exit",
 };
@@ -40,7 +42,7 @@ pub fn main(init: std.process.Init) !void {
     while (index < args.len) : (index += 1) {
         const flag = std.meta.stringToEnum(Flag, args[index]) orelse return error.UnknownFlag;
         switch (flag) {
-            .@"--out", .@"--err", .@"--out-bytes", .@"--exit" => {
+            .@"--out", .@"--err", .@"--out-bytes", .@"--sleep", .@"--exit" => {
                 index += 1;
                 if (index == args.len) return error.MissingValue;
             },
@@ -62,6 +64,12 @@ pub fn main(init: std.process.Init) !void {
                 try stdout.print("stdin: {d} bytes\n", .{try reader.interface.discardRemaining()});
             },
             .@"--cwd" => try stdout.print("{s}\n", .{try std.process.currentPathAlloc(io, arena)}),
+            .@"--sleep" => {
+                // Earlier output is in the files while the fixture sleeps.
+                try stdout.flush();
+                try stderr.flush();
+                try io.sleep(.fromSeconds(try std.fmt.parseUnsigned(i64, value, 10)), .awake);
+            },
             .@"--hang", .@"--exit" => {
                 // Output must reach the files before the fixture hangs or exits.
                 try stdout.flush();
