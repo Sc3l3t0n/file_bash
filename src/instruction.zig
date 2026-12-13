@@ -117,14 +117,25 @@ pub fn update(
     const writer = &writer_instance.interface;
 
     if (existing) |range| {
-        try writer.writeAll(text[0..range.start]);
+        var removed_range = range;
+        if (!install) {
+            // Remove the one LF install added: after the section, else before a section at EOF.
+            if (std.mem.startsWith(u8, text[removed_range.end..], "\n")) {
+                removed_range.end += 1;
+            } else if (removed_range.end == text.len and std.mem.endsWith(u8, text[0..removed_range.start], "\n")) {
+                removed_range.start -= 1;
+            }
+        }
+        try writer.writeAll(text[0..removed_range.start]);
         if (install) try writer.writeAll(block);
-        try writer.writeAll(text[range.end..]);
+        try writer.writeAll(text[removed_range.end..]);
     } else {
         try writer.writeAll(text);
-        if (text.len > 0 and text[text.len - 1] != '\n') try writer.writeByte('\n');
-        try writer.writeAll(block);
-        try writer.writeByte('\n');
+        if (text.len == 0 or text[text.len - 1] == '\n') {
+            try writer.writeAll(block ++ "\n");
+        } else {
+            try writer.writeAll("\n" ++ block);
+        }
     }
 
     try writer.flush();
@@ -142,6 +153,82 @@ test "instruction markers delimit only fb content and reject malformed sections"
 
     for ([_][]const u8{ start, end, end ++ start, block ++ block, start ++ start ++ end }) |invalid| {
         try t.expectError(error.InvalidInstructionMarkers, section(invalid));
+    }
+}
+
+test "install then uninstall restores the original bytes" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const directory = buffer[0..try tmp.dir.realPath(io, &buffer)];
+
+    const cases = [_]struct { original: []const u8, installed: []const u8 }{
+        .{ .original = "", .installed = block ++ "\n" },
+        .{ .original = "original", .installed = "original\n" ++ block },
+        .{ .original = "original\n", .installed = "original\n" ++ block ++ "\n" },
+        .{ .original = "a\r\nb\r\n", .installed = "a\r\nb\r\n" ++ block ++ "\n" },
+        .{ .original = "a\n\n", .installed = "a\n\n" ++ block ++ "\n" },
+    };
+    for (cases, 0..) |case, index| {
+        const name = try std.fmt.allocPrint(arena, "case{d}.md", .{index});
+        const path = try std.fs.path.join(arena, &.{ directory, name });
+        if (case.original.len > 0) try tmp.dir.writeFile(io, .{ .sub_path = name, .data = case.original });
+
+        for (0..2) |_| {
+            try t.expectEqual(Result.added, try update(io, arena, path, true));
+            try t.expectEqualStrings(case.installed, try tmp.dir.readFileAlloc(io, name, arena, .unlimited));
+            try t.expectEqual(Result.unchanged, try update(io, arena, path, true));
+            try t.expectEqual(Result.removed, try update(io, arena, path, false));
+            try t.expectEqualStrings(case.original, try tmp.dir.readFileAlloc(io, name, arena, .unlimited));
+            try t.expectEqual(Result.unchanged, try update(io, arena, path, false));
+        }
+    }
+
+    const middle = try std.fs.path.join(arena, &.{ directory, "middle.md" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "middle.md", .data = "before\n" ++ block ++ "\nafter" });
+    try t.expectEqual(Result.removed, try update(io, arena, middle, false));
+    try t.expectEqualStrings("before\nafter", try tmp.dir.readFileAlloc(io, "middle.md", arena, .unlimited));
+
+    const released = try std.fs.path.join(arena, &.{ directory, "released.md" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "released.md", .data = "original\n" ++ block ++ "\n" });
+    try t.expectEqual(Result.removed, try update(io, arena, released, false));
+    try t.expectEqualStrings("original\n", try tmp.dir.readFileAlloc(io, "released.md", arena, .unlimited));
+
+    const appended = try std.fs.path.join(arena, &.{ directory, "appended.md" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "appended.md", .data = "a\n" });
+    try t.expectEqual(Result.added, try update(io, arena, appended, true));
+    const appended_installed = try tmp.dir.readFileAlloc(io, "appended.md", arena, .unlimited);
+    try t.expectEqualStrings("a\n" ++ block ++ "\n", appended_installed);
+    try tmp.dir.writeFile(io, .{ .sub_path = "appended.md", .data = try std.mem.concat(arena, u8, &.{ appended_installed, "x\n" }) });
+    try t.expectEqual(Result.removed, try update(io, arena, appended, false));
+    try t.expectEqualStrings("a\nx\n", try tmp.dir.readFileAlloc(io, "appended.md", arena, .unlimited));
+}
+
+test "malformed markers fail without modifying the file" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const name = "malformed.md";
+    const malformed_text = "a\n" ++ block ++ "\n" ++ end ++ "\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = malformed_text });
+    const path = try tmp.dir.realPathFileAlloc(io, name, arena);
+
+    for ([_]bool{ true, false }) |install| {
+        try t.expectError(error.InvalidInstructionMarkers, update(io, arena, path, install));
+        try t.expectEqualStrings(malformed_text, try tmp.dir.readFileAlloc(io, name, arena, .unlimited));
     }
 }
 
