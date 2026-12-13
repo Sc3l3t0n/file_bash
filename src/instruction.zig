@@ -101,8 +101,16 @@ pub fn update(
         if (std.mem.eql(u8, text[range.start..range.end], block)) return .unchanged;
     };
 
+    const existing_stat: ?std.Io.File.Stat = cwd.statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+
     var file = try cwd.createFileAtomic(io, path, .{ .replace = true, .make_path = install });
     defer file.deinit(io);
+
+    // Unlike the creation mode, setPermissions is not masked by the umask.
+    if (existing_stat) |stat| try file.file.setPermissions(io, stat.permissions);
 
     var buffer: [1024]u8 = undefined;
     var writer_instance = file.file.writer(io, &buffer);
@@ -171,4 +179,50 @@ test "named targets resolve under the home directory" {
     try t.expectEqualStrings(expected, resolved);
 
     try t.expectEqualStrings("x/y.md", try (Target{ .custom = "x/y.md" }).path(t.allocator, &environ));
+}
+
+test "update keeps the permissions of an existing instruction file" {
+    const t = std.testing;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const io = t.io;
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const name = "AGENTS.md";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = name,
+        .data = "own rules\n",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, name, arena);
+
+    // Asserts the private mode and whether the current fb section is present;
+    // exact surrounding newlines are left to the newline handling tests.
+    const expectPrivateFileWithSection = struct {
+        fn check(directory: std.Io.Dir, expect_section: bool) !void {
+            const stat = try directory.statFile(io, name, .{});
+            try t.expectEqual(0o600, stat.permissions.toMode() & 0o777);
+
+            var buffer: [2048]u8 = undefined;
+            const text = try directory.readFile(io, name, &buffer);
+            try t.expect(std.mem.startsWith(u8, text, "own rules\n"));
+            try t.expectEqual(expect_section, std.mem.indexOf(u8, text, block) != null);
+            try t.expect(std.mem.indexOf(u8, text, "stale") == null);
+        }
+    }.check;
+
+    try t.expectEqual(Result.added, try update(io, arena, path, true));
+    try expectPrivateFileWithSection(tmp.dir, true);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "own rules\n" ++ start ++ "\nstale\n" ++ end ++ "\n" });
+    try t.expectEqual(Result.updated, try update(io, arena, path, true));
+    try expectPrivateFileWithSection(tmp.dir, true);
+
+    try t.expectEqual(Result.removed, try update(io, arena, path, false));
+    try expectPrivateFileWithSection(tmp.dir, false);
 }
