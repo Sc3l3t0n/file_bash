@@ -90,11 +90,18 @@ const Sandbox = struct {
 
     /// Runs fb from the sandbox directory with the sandbox environment.
     fn fb(sandbox: *Sandbox, args: []const []const u8) !Result {
+        var child = try sandbox.spawn(args);
+        defer child.kill(io);
+        return sandbox.finish(&child);
+    }
+
+    /// Starts fb like `fb` without waiting for it; collect it with `finish`.
+    fn spawn(sandbox: *Sandbox, args: []const []const u8) !std.process.Child {
         const argv = try std.mem.concat(sandbox.arena, []const u8, &.{ &.{sandbox.fb_path}, args });
         const stdin = try sandbox.tmp.dir.openFile(io, "stdin", .{});
         defer stdin.close(io);
 
-        var child = try std.process.spawn(io, .{
+        return std.process.spawn(io, .{
             .argv = argv,
             .cwd = .{ .dir = sandbox.tmp.dir },
             .environ_map = &sandbox.environ,
@@ -102,8 +109,10 @@ const Sandbox = struct {
             .stdout = .pipe,
             .stderr = .pipe,
         });
-        defer child.kill(io);
+    }
 
+    /// Reads the output of a spawned fb and waits for it to exit.
+    fn finish(sandbox: *Sandbox, child: *std.process.Child) !Result {
         var buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
         var reader: std.Io.File.MultiReader = undefined;
         reader.init(sandbox.arena, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
