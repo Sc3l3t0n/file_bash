@@ -355,6 +355,44 @@ test "named runs overwrite their output unless a lock remains" {
     try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, lock_path, .{}));
 }
 
+test "an invalid shell leaves the previous named run intact" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const previous_command = fixture ++ " --out success --err warning --exit 3";
+    const previous, const previous_report = try sandbox.json(&.{ "--json", "-n", "build", previous_command });
+    try t.expectEqual(3, previous.code);
+
+    // cmd is supported only on Windows.
+    const invalid_shells: []const []const u8 = if (builtin.os.tag == .windows) &.{"bad"} else &.{ "bad", "cmd" };
+    for (invalid_shells) |invalid_shell| {
+        try sandbox.environ.put("FILE_BASH_SHELL", invalid_shell);
+        const refused = try sandbox.fb(&.{ "-n", "build", fixture ++ " --out next" });
+        try t.expectEqual(1, refused.code);
+        try t.expectEqualStrings("", refused.stdout);
+        try t.expect(refused.stderr.len > 0);
+    }
+    // An unnamed run with an invalid shell does not move the last pointer either.
+    const refused_unnamed = try sandbox.fb(&.{fixture ++ " --out next"});
+    try t.expectEqual(1, refused_unnamed.code);
+    _ = sandbox.environ.swapRemove("FILE_BASH_SHELL");
+
+    const printed, const printed_report = try sandbox.json(&.{ "print", "--json", "build" });
+    try t.expectEqual(3, printed.code);
+    try t.expectEqualDeep(previous_report.command, printed_report.command);
+    try t.expectEqual(previous_report.exit_code, printed_report.exit_code);
+    try t.expectEqualStrings(previous_report.stdout.path, printed_report.stdout.path);
+    try t.expectEqualStrings("success\n", try sandbox.read(printed_report.stdout.path));
+    try t.expectEqualStrings("warning\n", try sandbox.read(printed_report.stderr.path));
+
+    const last, const last_report = try sandbox.json(&.{ "last", "--json" });
+    try t.expectEqual(3, last.code);
+    try t.expectEqualDeep(previous_report.command, last_report.command);
+    try t.expectEqualStrings(previous_report.stdout.path, last_report.stdout.path);
+}
+
 test "last and print report saved runs until clean removes them" {
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();

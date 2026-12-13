@@ -30,6 +30,8 @@ FILE_BASH_SHELL=fish fb 'echo hello'
 
 An unset or empty value uses the platform default. An unknown value is an error.
 `cmd` and `powershell` are available only on Windows; `pwsh` is cross-platform.
+An unknown value, or a Windows-only shell on another platform, fails before the
+command runs and leaves a named run's saved output and `fb last` unchanged.
 The selected shell must be available on `PATH`.
 
 ## Output size limit
