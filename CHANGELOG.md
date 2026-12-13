@@ -13,6 +13,9 @@ All notable changes to this project are documented here. The format follows
 - An unknown or unsupported `FILE_BASH_SHELL` fails before a named run's saved
   output is touched, so its previous command, output, status, and `fb last`
   stay intact.
+- `fb uninstall` restores the exact bytes the file had before `fb install`
+  instead of leaving an extra blank line behind with each cycle. A file without
+  a final newline keeps it that way after install.
 
 ## [0.2.0] - 2026-10-13
 

@@ -28,5 +28,7 @@ resolved against the current working directory.
 Install creates missing directories and files, and adds or updates a section
 between `<!-- fb:begin -->` and `<!-- fb:end -->`. Uninstall removes only that
 section, preserving surrounding content and leaving the file in place.
+Uninstall after installing into a file without an fb section restores its
+original bytes.
 Repeated installs and uninstalls are safe. Malformed or duplicate markers
 produce an error without modifying the file.
