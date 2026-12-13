@@ -38,10 +38,39 @@ pub const Lock = struct {
         var file = try directory.createFileAtomic(io, filename, .{ .replace = true });
         defer file.deinit(io);
 
+        try writeStarted(io, file.file);
+        try file.replace(io);
+    }
+
+    pub const Acquisition = union(enum) {
+        acquired,
+        /// Another run holds the lock; it was left in place.
+        conflict: Lock,
+    };
+
+    /// Records the current wall-clock time unless another run holds the lock.
+    /// The lock appears with its content in one step and never replaces an
+    /// existing one, so exactly one of several concurrent runs acquires it.
+    pub fn acquire(io: std.Io, directory: std.Io.Dir) !Acquisition {
+        var file = try directory.createFileAtomic(io, filename, .{ .replace = false });
+        defer file.deinit(io);
+
+        try writeStarted(io, file.file);
+        while (true) {
+            file.link(io) catch |err| switch (err) {
+                // A lock removed before it could be read belonged to a run
+                // that has finished, so try again.
+                error.PathAlreadyExists => if (try read(io, directory)) |held| return .{ .conflict = held } else continue,
+                else => return err,
+            };
+            return .acquired;
+        }
+    }
+
+    fn writeStarted(io: std.Io, file: std.Io.File) !void {
         var bytes: [24]u8 = undefined;
         const text = try std.fmt.bufPrint(&bytes, "{d}\n", .{clock.now(io).toSeconds()});
-        try file.file.writeStreamingAll(io, text);
-        try file.replace(io);
+        try file.writeStreamingAll(io, text);
     }
 
     /// Removes the lock; a missing file is not an error.
@@ -114,6 +143,27 @@ test "lock round trip, removal, and invalid content" {
 
     try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = "1700000000\r\n" });
     try t.expectEqual(1700000000, (try Lock.read(io, tmp.dir)).?.started);
+}
+
+test "acquire takes a free lock and leaves a held one unchanged" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try t.expectEqual(Lock.Acquisition.acquired, try Lock.acquire(io, tmp.dir));
+    const lock = (try Lock.read(io, tmp.dir)).?;
+    const now = clock.now(io).toSeconds();
+    try t.expect(lock.started <= now and lock.started + 60 > now);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = "1700000000\n" });
+    try t.expectEqual(Lock.Acquisition{ .conflict = .{ .started = 1700000000 } }, try Lock.acquire(io, tmp.dir));
+    var bytes: [24]u8 = undefined;
+    try t.expectEqualStrings("1700000000\n", try tmp.dir.readFile(io, filename, &bytes));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = "soon\n" });
+    try t.expectError(error.InvalidRunLock, Lock.acquire(io, tmp.dir));
+    try t.expectEqualStrings("soon\n", try tmp.dir.readFile(io, filename, &bytes));
 }
 
 test "conflict message reports elapsed time, UTC date, and the overwrite flag" {

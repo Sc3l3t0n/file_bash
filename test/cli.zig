@@ -402,6 +402,52 @@ test "an invalid shell leaves the previous named run intact" {
     try t.expectEqualStrings(previous_report.stdout.path, last_report.stdout.path);
 }
 
+test "only one of several concurrent runs of a name starts its command" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    // The winner writes its line, then sleeps far longer than starting all
+    // runs takes, so every other run finds its lock and a loser that touched
+    // the output would leave the line missing.
+    var sources: [8][]const u8 = undefined;
+    var children: [8]std.process.Child = undefined;
+    var spawned: usize = 0;
+    defer for (children[0..spawned]) |*child| child.kill(io);
+    for (&children, &sources, 0..) |*child, *source, index| {
+        source.* = try std.fmt.allocPrint(sandbox.arena, fixture ++ " --out run{d} --sleep 3", .{index});
+        child.* = try sandbox.spawn(&.{ "--json", "-n", "race", source.* });
+        spawned += 1;
+    }
+
+    var winner: ?Report = null;
+    var winner_index: usize = undefined;
+    for (&children, 0..) |*child, index| {
+        const result = try sandbox.finish(child);
+        if (result.code == 0) {
+            try t.expect(winner == null);
+            winner = try std.json.parseFromSliceLeaky(Report, sandbox.arena, result.stdout, .{});
+            winner_index = index;
+            continue;
+        }
+        try t.expectEqual(1, result.code);
+        try t.expectEqualStrings("", result.stdout);
+        try t.expect(std.mem.startsWith(u8, result.stderr, "run 'race' may still be running; its lock file was written "));
+        try t.expect(std.mem.endsWith(u8, result.stderr, ")\nwait for it to finish, or pass --overwrite only once you are sure the lock is stale (fb was killed or the process is gone)\n"));
+    }
+
+    const report = winner.?;
+    try t.expectEqual(0, report.exit_code);
+    try t.expectEqualStrings(sources[winner_index], report.command.?);
+    try t.expectEqualStrings(
+        try std.fmt.allocPrint(sandbox.arena, "run{d}\n", .{winner_index}),
+        try sandbox.read(report.stdout.path),
+    );
+    const lock_path = try std.fs.path.join(sandbox.arena, &.{ report.directory(), "lock" });
+    try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, lock_path, .{}));
+}
+
 test "last and print report saved runs until clean removes them" {
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();

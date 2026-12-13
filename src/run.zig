@@ -110,7 +110,7 @@ pub fn execute(
 
     // A leftover lock means the previous run of this name has not finished.
     if (parsed.name != null and !parsed.overwrite) {
-        const lock = Lock.read(io, output_dir) catch |err| switch (err) {
+        const acquisition = Lock.acquire(io, output_dir) catch |err| switch (err) {
             error.InvalidRunLock => {
                 try stderr.print(
                     "run '{s}' has an unreadable lock file and may still be running; wait for it to finish, or pass --overwrite only once you are sure the lock is stale (fb was killed or the process is gone)\n",
@@ -120,12 +120,14 @@ pub fn execute(
             },
             else => return err,
         };
-        if (lock) |held| {
-            try held.writeConflict(io, name, stderr);
-            return 1;
+        switch (acquisition) {
+            .acquired => {},
+            .conflict => |held| {
+                try held.writeConflict(io, name, stderr);
+                return 1;
+            },
         }
-    }
-    try Lock.write(io, output_dir);
+    } else try Lock.write(io, output_dir);
     defer Lock.remove(io, output_dir) catch {};
 
     try Output.Status.clear(io, output_dir);

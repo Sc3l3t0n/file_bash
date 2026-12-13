@@ -16,6 +16,9 @@ All notable changes to this project are documented here. The format follows
 - `fb uninstall` restores the exact bytes the file had before `fb install`
   instead of leaving an extra blank line behind with each cycle. A file without
   a final newline keeps it that way after install.
+- Of several runs of the same name started at once without `--overwrite`, only
+  one runs its command. The others fail with the lock conflict message and
+  leave its lock and saved output intact.
 
 ## [0.2.0] - 2026-10-13
 
