@@ -77,7 +77,7 @@ pub fn execute(
     }
     defer if (cwd) |opened| opened.close(io);
 
-    // Resolved before any file is touched so an invalid limit never overwrites a named run.
+    // Resolved before any file is touched so an invalid limit or shell never overwrites a named run.
     const max_size: ?u64 = if (parsed.unlimited) null else limit.maxSize(environ) catch {
         try stderr.print(
             "invalid {s} '{s}'; use a positive integer with an optional K, M, or G suffix (for example, 256M)\n",
@@ -85,6 +85,7 @@ pub fn execute(
         );
         return 1;
     };
+    const shell_argv = try shell.command(environ, parsed.source);
 
     // Keep each run's files together and leave them available after exit.
     var random_name: [32]u8 = undefined;
@@ -135,7 +136,6 @@ pub fn execute(
     defer stderr_file.close(io);
 
     const output_path = try std.fs.path.join(arena, &.{ outputs.path, name });
-    const shell_argv = try shell.command(environ, parsed.source);
 
     // With --async the paths are reported before spawning so a caller can follow
     // the output while the command is still running.
