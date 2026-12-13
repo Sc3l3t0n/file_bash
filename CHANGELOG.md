@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `fb install` and `fb uninstall` keep the permissions of an existing
+  instruction file, so a private `0600` file no longer becomes `0644`.
+
 ## [0.2.0] - 2026-10-13
 
 ### Added
