@@ -13,13 +13,15 @@ const usage =
     \\       fb print [options] <id>
     \\       fb clean
     \\       fb install|init|uninstall [agents|claude|codex|antigravity|custom <path>]
+    \\       fb install|init --print
     \\
     \\Commands:
     \\  run        run a shell command and save stdout and stderr to files (default)
     \\  last       print saved output again without rerunning the command
     \\  print      print a saved run by ID without rerunning the command
     \\  clean      remove all saved output from the fb output directory
-    \\  install    install fb instructions into a global agent file (alias: init)
+    \\  install    install fb instructions into a global agent file (alias: init);
+    \\             --print writes them to stdout instead
     \\  uninstall  remove fb instructions from a global agent file
     \\
     \\Options:
@@ -90,6 +92,11 @@ fn dispatch(
         .print => print.execute(io, arena, parsed.args, environ, stdout, stderr),
         .clean => clean.execute(io, arena, parsed.args, environ, stdout, stderr),
         .install, .uninstall => blk: {
+            if (parsed.command == .install and parsed.args.len == 1 and std.mem.eql(u8, parsed.args[0], "--print")) {
+                try stdout.writeAll(instruction.section_with_markers);
+                break :blk 0;
+            }
+
             const target = instruction.Target.parse(parsed.args) orelse {
                 try stderr.writeAll(usage);
                 break :blk 2;
