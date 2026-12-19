@@ -547,6 +547,34 @@ test "-C and FILE_BASH_CWD set the working directory" {
     );
 }
 
+test "install --print writes the section install adds, without writing a file" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const printed = try sandbox.fb(&.{ "install", "--print" });
+    try t.expectEqual(0, printed.code);
+    try t.expectEqualStrings("", printed.stderr);
+    try t.expect(std.mem.startsWith(u8, printed.stdout, "<!-- fb:begin -->\n"));
+    try t.expect(std.mem.endsWith(u8, printed.stdout, "\n<!-- fb:end -->\n"));
+    try t.expectError(error.FileNotFound, sandbox.tmp.dir.access(io, ".agents", .{}));
+
+    const installed = try sandbox.fb(&.{ "install", "custom", "RULES.md" });
+    try t.expectEqual(0, installed.code);
+    try t.expectEqualStrings(printed.stdout, try sandbox.tmp.dir.readFileAlloc(io, "RULES.md", sandbox.arena, .unlimited));
+
+    const alias = try sandbox.fb(&.{ "init", "--print" });
+    try t.expectEqual(0, alias.code);
+    try t.expectEqualStrings(printed.stdout, alias.stdout);
+
+    const help = try sandbox.fb(&.{"--help"});
+    const with_target = try sandbox.fb(&.{ "install", "--print", "claude" });
+    try t.expectEqual(2, with_target.code);
+    try t.expectEqualStrings("", with_target.stdout);
+    try t.expectEqualStrings(help.stdout, with_target.stderr);
+}
+
 test "invalid arguments report the problem and exit with 2" {
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();

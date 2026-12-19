@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `fb install --print` writes the `fb` instruction section, markers included,
+  to standard output without touching any file.
+
 ## [0.2.1] - 2026-12-13
 
 ### Fixed

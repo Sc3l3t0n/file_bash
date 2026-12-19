@@ -18,6 +18,7 @@ fb install
 fb install codex
 fb install custom ~/.config/rules.md
 fb uninstall claude
+fb install --print
 ```
 
 Named targets install globally only. Home lookup uses `HOME` on Unix and
@@ -30,5 +31,7 @@ between `<!-- fb:begin -->` and `<!-- fb:end -->`. Uninstall removes only that
 section, preserving surrounding content and leaving the file in place.
 Uninstall after installing into a file without an fb section restores its
 original bytes.
+`fb install --print` writes that section, markers included, to standard output
+instead of a file, for adding it to an instruction file by hand.
 Repeated installs and uninstalls are safe. Malformed or duplicate markers
 produce an error without modifying the file.

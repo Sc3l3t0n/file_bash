@@ -64,6 +64,9 @@ const content =
 
 const block = start ++ "\n" ++ content ++ "\n" ++ end;
 
+/// The fb section with its markers and final newline, as install writes it into a new file.
+pub const section_with_markers = block ++ "\n";
+
 const Section = struct { start: usize, end: usize };
 
 fn section(text: []const u8) !?Section {
@@ -132,7 +135,7 @@ pub fn update(
     } else {
         try writer.writeAll(text);
         if (text.len == 0 or text[text.len - 1] == '\n') {
-            try writer.writeAll(block ++ "\n");
+            try writer.writeAll(section_with_markers);
         } else {
             try writer.writeAll("\n" ++ block);
         }
