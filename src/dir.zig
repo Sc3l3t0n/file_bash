@@ -211,9 +211,11 @@ test "home directory must be present and absolute" {
     try t.expectEqualStrings(path, try homePath(&environ));
 }
 
+pub const max_run_name_length = 64;
+
 /// Portable single-component run names, excluding internal and Windows device names.
 pub fn validRunName(name: []const u8) bool {
-    if (name.len == 0 or name.len > 64) return false;
+    if (name.len == 0 or name.len > max_run_name_length) return false;
     for (name) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return false;
     }

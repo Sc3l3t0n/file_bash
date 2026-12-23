@@ -54,7 +54,8 @@ pub fn execute(
     const outputs = try dir.openOutputs(io, arena, environ, .open) orelse return missing(stderr);
     defer outputs.parent.close(io);
 
-    const id = outputs.parent.readFileAlloc(io, dir.last_filename, arena, .limited(64)) catch |err| switch (err) {
+    // The read fails when it reaches the limit, so allow one byte more than the longest ID.
+    const id = outputs.parent.readFileAlloc(io, dir.last_filename, arena, .limited(dir.max_run_name_length + 1)) catch |err| switch (err) {
         error.FileNotFound => return missing(stderr),
         else => return err,
     };
@@ -169,7 +170,7 @@ test "last reports a running run and an unfinished one" {
     try t.expectEqualStrings("", stopped_out.written());
     try t.expectEqualStrings("last run did not finish; fb stopped before saving its completion status\n", stopped_err.written());
 
-    try Lock.write(io, directory);
+    _ = try Lock.write(io, directory);
     var running_out: std.Io.Writer.Allocating = .init(arena);
     var running_err: std.Io.Writer.Allocating = .init(arena);
     try t.expectEqual(0, try execute(io, arena, &.{ "--json", "--out:tail=1" }, &environ, &running_out.writer, &running_err.writer));

@@ -7,6 +7,8 @@ const command = @import("command.zig");
 const last = @import("last.zig");
 const limit = @import("limit.zig");
 const Lock = @import("lock.zig").Lock;
+const append_file = @import("append_file.zig");
+const executable = @import("executable.zig");
 
 const usage =
     \\Usage: fb [run] [options] '<command>'
@@ -86,6 +88,14 @@ pub fn execute(
         return 1;
     };
     const shell_argv = try shell.command(environ, parsed.source);
+    const shell_name = shell_argv.slice()[0];
+    if (!try executable.isAvailable(io, arena, environ, cwd orelse .cwd(), shell_name)) {
+        try stderr.print(
+            "shell '{s}' was not found on PATH; install it or set FILE_BASH_SHELL to an available shell\n",
+            .{shell_name},
+        );
+        return 1;
+    }
 
     // Keep each run's files together and leave them available after exit.
     var random_name: [32]u8 = undefined;
@@ -109,7 +119,7 @@ pub fn execute(
     defer output_dir.close(io);
 
     // A leftover lock means the previous run of this name has not finished.
-    if (parsed.name != null and !parsed.overwrite) {
+    const lock = if (parsed.name != null and !parsed.overwrite) lock: {
         const acquisition = Lock.acquire(io, output_dir) catch |err| switch (err) {
             error.InvalidRunLock => {
                 try stderr.print(
@@ -121,20 +131,20 @@ pub fn execute(
             else => return err,
         };
         switch (acquisition) {
-            .acquired => {},
+            .acquired => |lock| break :lock lock,
             .conflict => |held| {
                 try held.writeConflict(io, name, stderr);
                 return 1;
             },
         }
     } else try Lock.write(io, output_dir);
-    defer Lock.remove(io, output_dir) catch {};
+    defer lock.remove(io, output_dir) catch {};
 
     try Output.Status.clear(io, output_dir);
     try output_dir.writeFile(io, .{ .sub_path = Output.command_filename, .data = parsed.source });
-    const stdout_file = try output_dir.createFile(io, "stdout", .{});
+    const stdout_file = try append_file.create(io, output_dir, "stdout");
     defer stdout_file.close(io);
-    const stderr_file = try output_dir.createFile(io, "stderr", .{});
+    const stderr_file = try append_file.create(io, output_dir, "stderr");
     defer stderr_file.close(io);
 
     const output_path = try std.fs.path.join(arena, &.{ outputs.path, name });
@@ -156,32 +166,71 @@ pub fn execute(
         .max_size = max_size,
     });
 
+    // The command has started, so from here on its exit code is returned even
+    // when fb cannot save or print something.
     last.remember(io, parent_dir, name) catch |err| {
-        // The shell has started; reap it even if saving the pointer fails.
-        _ = child.wait(io) catch {};
-        return err;
+        stderr.print("failed to save the run ID for 'fb last': {s}\n", .{@errorName(err)}) catch {};
     };
 
     const status = try child.wait(io);
     if (status.timed_out) {
-        try stderr.print("command timed out after {f} and was killed\n", .{parsed.timeout.?});
+        stderr.print("command timed out after {f} and was killed\n", .{parsed.timeout.?}) catch {};
     }
-    if (status.oversized) |stream| {
-        try stderr.print("{s} exceeded the ", .{@tagName(stream)});
-        try Output.writeSize(max_size.?, stderr);
-        try stderr.print(" size limit and the command was killed; raise {s} or pass --unlimited\n", .{limit.key});
+    if (status.oversized) |stream| writeOversized(stream, max_size.?, stderr) catch {};
+
+    finish(io, arena, .{
+        .lock = lock,
+        .status = status,
+        .directory = output_dir,
+        .path = output_path,
+        .name = name,
+        .options = parsed,
+    }, stdout, stderr) catch |err| {
+        stderr.print("failed to save or print the command's results: {s}\n", .{@errorName(err)}) catch {};
+    };
+
+    // Output that cannot be written is dropped so the final flush in main
+    // does not replace the command's exit code.
+    stdout.flush() catch {};
+    _ = stdout.consumeAll();
+    stderr.flush() catch {};
+    _ = stderr.consumeAll();
+
+    return status.code;
+}
+
+fn writeOversized(stream: Output.StreamType, max_size: u64, stderr: *std.Io.Writer) !void {
+    try stderr.print("{s} exceeded the ", .{@tagName(stream)});
+    try Output.writeSize(max_size, stderr);
+    try stderr.print(" size limit and the command was killed; raise {s} or pass --unlimited\n", .{limit.key});
+}
+
+const Finished = struct {
+    lock: Lock,
+    status: Child.Status,
+    directory: std.Io.Dir,
+    path: []const u8,
+    name: []const u8,
+    options: command.Run,
+};
+
+/// Saves the status and prints the report. When another run has replaced this
+/// one, the files belong to that run, so they are neither changed nor reported.
+fn finish(io: std.Io, arena: std.mem.Allocator, run: Finished, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    if (!try run.lock.isHeld(io, run.directory)) {
+        try stderr.print("run '{s}' was replaced or removed while its command ran; its results were not saved\n", .{run.name});
+        return;
     }
 
     try (Output.Status{
-        .exit_code = status.code,
-        .timed_out = status.timed_out,
-        .oversized = status.oversized,
-        .duration = status.duration,
-    }).save(io, output_dir);
-    const output = try Output.read(io, arena, output_dir, output_path, parsed.stdout, parsed.stderr);
-    try output.writeReport(io, output_dir, parsed.style, stdout);
-
-    return status.code;
+        .exit_code = run.status.code,
+        .timed_out = run.status.timed_out,
+        .oversized = run.status.oversized,
+        .duration = run.status.duration,
+    }).save(io, run.directory);
+    const output = try Output.read(io, arena, run.directory, run.path, run.options.stdout, run.options.stderr);
+    try output.writeReport(io, run.directory, run.options.style, stdout);
+    try stdout.flush();
 }
 
 test {
@@ -190,4 +239,6 @@ test {
     _ = shell;
     _ = limit;
     _ = @import("lock.zig");
+    _ = append_file;
+    _ = executable;
 }

@@ -30,6 +30,12 @@ command.
 Output goes directly to the files while the command runs, and the files remain
 until you remove them or the system cleans its temporary directory.
 
+Both files are opened in append mode, so everything a command writes to its
+standard output and error lands at the end of the file. On Linux, a command
+that opens its own output by path, as in `echo done > /dev/stdout` or
+`> /dev/stderr`, truncates the file first and loses the output saved so far. Use
+`>&1`, `>&2`, or `>> /dev/stdout` instead, which keep it.
+
 With `--async` (short form `-a`), paths are printed before the command starts so
 the files can be followed while it runs. The summary header, file sizes, and
 requested excerpts are printed after the command finishes.
@@ -47,13 +53,16 @@ Names contain 1–64 ASCII letters, digits, hyphens, or underscores. `last` is
 reserved case-insensitively. Windows binaries also reserve device names.
 Reusing a name overwrites its stdout, stderr, command, and completion status. While a
 command runs, its directory holds a `lock` file containing the Unix seconds at
-which it started; the file is removed when the run finishes. Reusing a name
+which it started and a random token that identifies the run; the file is removed
+when the run finishes. Reusing a name
 whose lock still exists fails with exit code 1 and reports how long ago the
 lock was written, so a still-running command is not clobbered. Wait for the
 run to finish. Use `--overwrite` only after confirming the lock is stale, for
 example because `fb` itself was killed or the process no longer exists; an
-overwrite while the old command is still writing corrupts its output and lets
-the old run remove the new lock when it exits. `--overwrite` requires `--name`.
+overwrite while the old command is still writing mixes its output into the new
+run's files. When the replaced run finishes, it leaves the new run's lock and
+status alone, prints a note on stderr instead of a report, and still returns its
+command's exit code. `--overwrite` requires `--name`.
 Unnamed runs use random IDs.
 `fb last`, `fb print`, and `fb clean` also work with named runs.
 
@@ -173,6 +182,9 @@ fb run -u 'tar cf - . | base64'
 
 The runner returns the command's exit code, or 128 plus the signal capped at
 255 when terminated by a signal. Missing or invalid arguments return 2; runner
-errors return 1.
+errors return 1. Once the command has started, its exit code takes precedence:
+if `fb` then cannot save the results or print the report, for example because
+the disk is full, standard output is closed, or the run directory was deleted,
+it reports its own error on stderr and still returns the command's exit code.
 
 Print the program version with `fb --version` or `fb -v`.

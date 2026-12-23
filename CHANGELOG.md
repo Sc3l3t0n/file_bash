@@ -11,6 +11,25 @@ All notable changes to this project are documented here. The format follows
 - `fb install --print` writes the `fb` instruction section, markers included,
   to standard output without touching any file.
 
+### Changed
+
+- The `lock` file has a second line with a random token that identifies the run.
+  Locks written by older versions are still understood.
+
+### Fixed
+
+- A run replaced with `--overwrite` no longer saves its status into the new run
+  or removes the new run's lock when it finishes. It notes the replacement on
+  stderr and returns its own command's exit code.
+- `fb run` returns the command's exit code even when it cannot save the results
+  or print the report, for example on a full disk; its own error goes to stderr.
+- `fb last` works after a run with a 64-character name.
+- A shell that is missing from `PATH` fails with a message naming it before a
+  named run's saved output is touched.
+- A command that opens its own output by path, such as `/dev/stderr`, no longer
+  leaves NUL bytes in the saved file, and output appended with
+  `>> /dev/stdout` is no longer overwritten.
+
 ## [0.2.1] - 2026-12-13
 
 ### Fixed
