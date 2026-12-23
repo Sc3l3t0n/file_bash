@@ -16,6 +16,7 @@ const usage =
     \\  --json                    print results as JSON
     \\  -d, --head <n>            first n lines of stdout and stderr
     \\  -l, --tail <n>            last n lines of stdout and stderr
+    \\                            (each head and tail is capped at 32 KB)
     \\  -o:d, --out:head <n>      first n lines of stdout only
     \\  -o:l, --out:tail <n>      last n lines of stdout only
     \\  -e:d, --err:head <n>      first n lines of stderr only

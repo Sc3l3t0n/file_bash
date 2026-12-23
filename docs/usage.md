@@ -80,10 +80,11 @@ fb print --json 0123456789abcdef0123456789abcdef
 `last` and `print` also report any run that has not finished, so output can be
 checked while the command continues. The header reads `[fb running]` with
 the time since the run started, sizes and excerpts cover the output written so
-far, JSON reports `exit_code` as `null`, and `fb` returns 0 after a note on
-stderr. A run whose `fb` process was killed keeps its lock and reports as
-running indefinitely. A run that stopped without a status and without a lock,
-because `fb` failed before the command finished, reports an error and returns 1.
+far (excerpts end at the reported size), JSON reports `exit_code` as `null`, and
+`fb` returns 0 after a note on stderr. A run whose `fb` process was killed keeps
+its lock and reports as running indefinitely. A run that stopped without a
+status and without a lock, because `fb` failed before the command finished,
+reports an error and returns 1.
 
 Each run writes only its ID to `file_bash/last` after successfully starting the
 shell. A failed start leaves the previous run ID unchanged. The run directory
@@ -120,14 +121,23 @@ fb run --tail 20 'zig build test'
 fb run -o:l 5 -e:l=50 'make'
 ```
 
+Each excerpt is capped at 32 KB, so a very long line cannot flood the report. A
+head keeps its first bytes and a tail its last bytes, without splitting a UTF-8
+character. The marker of a cut excerpt gives the number of bytes left out of
+the requested lines, for example
+`>>> stdout tail 1 (truncated, 2967233 bytes omitted)`. The file still holds the
+full output.
+
 ## JSON output
 
 `--json` prints one JSON object on completion instead of the text report. It
 cannot be combined with `--async`. `command` holds the shell source exactly as
 passed to `fb run`, or `null` for runs saved by an older `fb`. Both streams contain `path` and `size` in
-bytes, plus `head` and/or `tail` when requested. The result includes `exit_code`,
-`timed_out`, `oversized` (`"stdout"`, `"stderr"`, or `null`), and `duration_ns`,
-the command's run time in nanoseconds; `fb` still returns the command's exit
+bytes, plus `head` and/or `tail` when requested. An excerpt cut at 32 KB is
+followed by `"head_truncated": true` or `"tail_truncated": true`; the field is
+absent otherwise. The cap counts bytes of the output file, before JSON escaping.
+The result includes `exit_code`, `timed_out`, `oversized` (`"stdout"`,
+`"stderr"`, or `null`), and `duration_ns`, the command's run time in nanoseconds; `fb` still returns the command's exit
 code. For a run that has not finished, `exit_code` is `null` and `duration_ns`
 is the time since it started. Diagnostics go to stderr.
 
@@ -138,8 +148,7 @@ fb run --json --head 3 'echo hello'
 Excerpts keep the text style's final newline. Paths and excerpts are always JSON
 strings: valid UTF-8 is preserved, and invalid bytes become `\u00XX` escapes.
 These escapes map bytes to Unicode characters for display rather than providing
-a lossless binary encoding. Both output styles stream excerpts without
-buffering the entire value. The saved files always retain the original bytes.
+a lossless binary encoding. The saved files always retain the original bytes.
 
 ## Timeouts and exit codes
 

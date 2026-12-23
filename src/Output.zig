@@ -203,7 +203,7 @@ fn writeText(output: Output, io: std.Io, directory: std.Io.Dir, out: *std.Io.Wri
             const file = try directory.openFile(io, name, .{});
             defer file.close(io);
 
-            try excerpt.write(io, file, stream.lines, name, out);
+            try excerpt.write(io, file, stream.size, stream.lines, name, out);
         }
     }
 }
@@ -240,14 +240,20 @@ fn writeJson(output: Output, io: std.Io, directory: std.Io.Dir, out: *std.Io.Wri
             const file = try directory.openFile(io, name, .{});
             defer file.close(io);
 
+            var buffer: [excerpt.max_size]u8 = undefined;
             inline for (.{ "head", "tail" }) |kind| {
                 if (@field(stream.lines, kind)) |count| {
+                    const section: excerpt.Section = try @field(excerpt, kind)(io, file, stream.size, count, &buffer);
                     try json.objectField(kind);
                     try json.beginWriteRaw();
                     var escaped = try JsonString.begin(out);
-                    try @field(excerpt, kind)(io, file, count, &escaped.writer);
+                    try section.write(&escaped.writer);
                     try escaped.finish();
                     json.endWriteRaw();
+                    if (section.omitted > 0) {
+                        try json.objectField(kind ++ "_truncated");
+                        try json.write(true);
+                    }
                 }
             }
         }
@@ -526,6 +532,37 @@ test "read reports a running run from its lock and rejects an unfinished one wit
     const ahead = try read(io, arena, tmp.dir, "/test/run", .{}, .{});
     try t.expectEqual(null, ahead.exit_code);
     try t.expectEqual(0, ahead.duration.toNanoseconds());
+}
+
+test "excerpts of a running run end at the reported size" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "stdout", .data = "one\npart" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "stderr", .data = "" });
+    try Status.clear(io, tmp.dir);
+    try Lock.write(io, tmp.dir);
+    const output = try read(io, arena, tmp.dir, "/test/run", .{ .head = 9, .tail = 1 }, .{});
+
+    // The command keeps writing after the size was read.
+    try tmp.dir.writeFile(io, .{ .sub_path = "stdout", .data = "one\npartial\ntwo\n" });
+
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try output.writeText(io, tmp.dir, &text.writer);
+    try t.expect(std.mem.endsWith(u8, text.written(), "\n>>> stdout head 9\none\npart\n<<<\n\n>>> stdout tail 1\npart\n<<<\n"));
+
+    var json: std.Io.Writer.Allocating = .init(arena);
+    try output.writeJson(io, tmp.dir, &json.writer);
+    const stdout = (try std.json.parseFromSliceLeaky(std.json.Value, arena, json.written(), .{})).object.get("stdout").?.object;
+    try t.expectEqual(8, stdout.get("size").?.integer);
+    try t.expectEqualStrings("one\npart\n", stdout.get("head").?.string);
+    try t.expectEqualStrings("part\n", stdout.get("tail").?.string);
 }
 
 test "running report has no exit code" {

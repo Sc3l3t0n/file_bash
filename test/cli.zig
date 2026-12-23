@@ -37,7 +37,9 @@ const Report = struct {
         path: []const u8,
         size: u64,
         head: ?[]const u8 = null,
+        head_truncated: bool = false,
         tail: ?[]const u8 = null,
+        tail_truncated: bool = false,
     };
 
     /// The run directory holding both output files.
@@ -282,6 +284,37 @@ test "JSON excerpts follow the per-stream options" {
     try t.expectEqual(null, report.stderr.head);
     try t.expectEqualStrings("last\n", report.stderr.tail.?);
     try t.expectEqualStrings("first\nlast", try sandbox.read(report.stderr.path));
+}
+
+test "excerpts are capped at 32 KB and report the cut" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const kept: [32768]u8 = @splat('x');
+    const command = fixture ++ " --out first --out-bytes 100000 --out last --err short";
+    const result = try sandbox.fb(&.{ "-n", "long", "--out:head", "2", "-l", "1", command });
+    _, const report = try sandbox.json(&.{ "print", "--json", "--out:head", "2", "-l", "1", "long" });
+    try t.expectEqualStrings(
+        "[fb exit=0 time=<time>]\n" ++
+            "command: " ++ command ++ "\n" ++
+            "stdout (97.6 KB): <run>/stdout\n" ++
+            "stderr (6 B): <run>/stderr\n" ++
+            "\n>>> stdout head 2 (truncated, 67243 bytes omitted)\n" ++
+            "first\n" ++ kept[0 .. kept.len - "first\n".len] ++ "\n<<<\n" ++
+            "\n>>> stdout tail 1 (truncated, 67237 bytes omitted)\n" ++
+            kept[0 .. kept.len - "last\n".len] ++ "last\n<<<\n" ++
+            "\n>>> stderr tail 1\nshort\n<<<\n",
+        try sandbox.normalize(result.stdout, report.directory()),
+    );
+
+    try t.expectEqualStrings("first\n" ++ kept[0 .. kept.len - "first\n".len] ++ "\n", report.stdout.head.?);
+    try t.expect(report.stdout.head_truncated);
+    try t.expectEqualStrings(kept[0 .. kept.len - "last\n".len] ++ "last\n", report.stdout.tail.?);
+    try t.expect(report.stdout.tail_truncated);
+    try t.expectEqualStrings("short\n", report.stderr.tail.?);
+    try t.expect(!report.stderr.tail_truncated);
 }
 
 test "a timeout kills the command and exits with 124" {
