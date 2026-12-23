@@ -1,5 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const dir = @import("dir.zig");
+const windows_process = @import("windows_process.zig");
 
 pub const Shell = enum {
     sh,
@@ -41,8 +43,8 @@ pub const Error = error{
     /// `cmd.exe` would silently drop every line but the first.
     MultiLineCmdCommand,
     /// `cmd.exe` would silently run in the Windows directory instead.
-    UncCmdDirectory,
-} || std.mem.Allocator.Error || std.process.CurrentPathAllocError;
+    UnsupportedCmdDirectory,
+} || std.mem.Allocator.Error || std.Io.UnexpectedError || std.process.CurrentPathAllocError;
 
 /// Prepares the configured shell to run `source` in `cwd`, or in fb's own
 /// working directory when null. Windows shells that ship with the system use
@@ -62,17 +64,7 @@ pub fn command(
 
     return switch (selected) {
         inline .sh, .bash, .zsh, .fish, .nu => |shell| .{ .argv = .{ .three = .{ @tagName(shell), "-c", source } } },
-        .cmd => if (builtin.os.tag == .windows) {
-            const lines = std.mem.trimEnd(u8, source, "\r\n");
-            if (std.mem.findScalar(u8, lines, '\n') != null) return error.MultiLineCmdCommand;
-            if (try isUnc(io, arena, cwd)) return error.UncCmdDirectory;
-
-            const quoted = try std.fmt.allocPrint(arena, "\"{s}\"", .{source});
-            return .{
-                .argv = .{ .five = .{ try systemPath(arena, "cmd.exe"), "/d", "/s", "/c", quoted } },
-                .verbatim = true,
-            };
-        } else error.UnsupportedShell,
+        .cmd => if (builtin.os.tag == .windows) cmdCommand(io, arena, source, cwd) else error.UnsupportedShell,
         .powershell => if (builtin.os.tag == .windows) .{ .argv = .{ .four = .{
             try systemPath(arena, "WindowsPowerShell\\v1.0\\powershell.exe"),
             "-NoProfile",
@@ -83,18 +75,22 @@ pub fn command(
     };
 }
 
-/// Resolves a program in the Windows system directory, usually `C:\Windows\System32`.
-fn systemPath(arena: std.mem.Allocator, sub_path: []const u8) ![]const u8 {
-    const directory = try std.unicode.wtf16LeToWtf8Alloc(arena, std.os.windows.getSystemDirectoryWtf16Le());
-    return std.fs.path.join(arena, &.{ directory, sub_path });
+fn cmdCommand(io: std.Io, arena: std.mem.Allocator, source: []const u8, cwd: ?[]const u8) Error!Command {
+    // Trailing line breaks add no command and could end up in an argument.
+    const line = std.mem.trimEnd(u8, source, "\r\n");
+    if (std.mem.findScalar(u8, line, '\n') != null) return error.MultiLineCmdCommand;
+    if (try dir.isUncOrDevicePath(io, arena, cwd)) return error.UnsupportedCmdDirectory;
+
+    const quoted = try std.fmt.allocPrint(arena, "\"{s}\"", .{line});
+    return .{
+        .argv = .{ .five = .{ try systemPath(arena, "cmd.exe"), "/d", "/s", "/c", quoted } },
+        .verbatim = true,
+    };
 }
 
-/// Whether the working directory starts with two separators. `cmd.exe` runs in
-/// the Windows directory instead of such a path.
-fn isUnc(io: std.Io, arena: std.mem.Allocator, cwd: ?[]const u8) !bool {
-    const current = try std.process.currentPathAlloc(io, arena);
-    const absolute = try std.fs.path.resolve(arena, &.{ current, cwd orelse "." });
-    return std.mem.startsWith(u8, absolute, "\\\\");
+/// Resolves a program in the Windows system directory.
+fn systemPath(arena: std.mem.Allocator, sub_path: []const u8) ![]const u8 {
+    return std.fs.path.join(arena, &.{ try windows_process.systemDirectory(arena), sub_path });
 }
 
 test "configured shell command lines" {

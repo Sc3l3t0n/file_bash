@@ -18,9 +18,20 @@ const kernel32 = struct {
         hProcess: windows.HANDLE,
         lpExitCode: *windows.DWORD,
     ) callconv(.winapi) windows.BOOL;
+    extern "kernel32" fn GetSystemDirectoryW(
+        lpBuffer: [*]u16,
+        uSize: windows.UINT,
+    ) callconv(.winapi) windows.UINT;
 };
 
-const DUPLICATE_SAME_ACCESS: windows.DWORD = 2;
+/// Returns the absolute path of the system directory, usually `C:\Windows\System32`.
+pub fn systemDirectory(arena: std.mem.Allocator) ![]const u8 {
+    var buffer: [windows.MAX_PATH]u16 = undefined;
+    const len = kernel32.GetSystemDirectoryW(&buffer, buffer.len);
+    if (len == 0 or len > buffer.len) return windows.unexpectedError(windows.GetLastError());
+
+    return std.unicode.wtf16LeToWtf8Alloc(arena, buffer[0..len]);
+}
 
 /// Starts `argv[0]`, an absolute path or a name found on `PATH`. `verbatim`
 /// passes the other arguments joined by spaces instead of quoting them.
@@ -32,27 +43,43 @@ pub fn spawn(
 ) !std.process.Child {
     if (verbatim) return spawnVerbatim(io, arena, options);
     if (std.fs.path.isAbsolute(options.argv[0])) return std.process.spawn(io, options);
-    return spawnFromPath(io, options);
+
+    // std would search the child's working directory first, which may be an
+    // untrusted checkout.
+    const argv = try arena.dupe([]const u8, options.argv);
+    argv[0] = try findOnPath(io, arena, options.environ_map.?, options.argv[0]) orelse return error.FileNotFound;
+    var absolute_options = options;
+    absolute_options.argv = argv;
+    return std.process.spawn(io, absolute_options);
 }
 
-/// Runs `argv[0]` from the first absolute `PATH` entry that has it. std also
-/// searches the child's working directory, which may be an untrusted checkout.
-fn spawnFromPath(io: std.Io, options: std.process.SpawnOptions) !std.process.Child {
-    var entries = std.mem.tokenizeScalar(u8, options.environ_map.?.get("PATH") orelse "", std.fs.path.delimiter);
+/// Extensions of the programs std can start, in the order Windows tries them.
+const program_extensions = [_][]const u8{ ".com", ".exe", ".bat", ".cmd" };
+
+/// Returns the absolute path of the first program called `name` in the
+/// absolute `PATH` entries; unusable entries are skipped.
+fn findOnPath(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    name: []const u8,
+) !?[]const u8 {
+    var entries = std.mem.tokenizeScalar(u8, environ.get("PATH") orelse "", std.fs.path.delimiter);
     while (entries.next()) |entry| {
         if (!std.fs.path.isAbsolute(entry)) continue;
         var directory = std.Io.Dir.openDirAbsolute(io, entry, .{}) catch continue;
         defer directory.close(io);
 
-        var entry_options = options;
-        entry_options.exe = .{ .path = directory };
-        return std.process.spawn(io, entry_options) catch |err| switch (err) {
-            error.FileNotFound, error.AccessDenied, error.InvalidExe => continue,
-            else => return err,
-        };
+        for (program_extensions) |extension| {
+            const filename = try std.mem.concat(arena, u8, &.{ name, extension });
+            // Programs from the Microsoft Store are links that only
+            // `CreateProcessW` can follow.
+            const stat = directory.statFile(io, filename, .{ .follow_symlinks = false }) catch continue;
+            if (stat.kind != .directory) return try std.fs.path.join(arena, &.{ entry, filename });
+        }
     }
 
-    return error.FileNotFound;
+    return null;
 }
 
 /// Runs the absolute path `argv[0]` through `CreateProcessW`, because std
@@ -76,7 +103,7 @@ fn spawnVerbatim(
         .zig_progress_handle = windows.INVALID_HANDLE_VALUE,
     });
 
-    const stdin = try std.Io.Dir.cwd().openFile(io, "NUL", .{});
+    const stdin = try std.Io.Dir.openFileAbsolute(io, "\\\\.\\NUL", .{});
     defer stdin.close(io);
     const stdout = options.stdout.file;
     const stderr = options.stderr.file;
@@ -143,7 +170,7 @@ pub fn wait(io: std.Io, process: *std.process.Child) std.process.Child.WaitError
         &handle,
         0,
         .FALSE,
-        DUPLICATE_SAME_ACCESS,
+        windows.DUPLICATE_SAME_ACCESS,
     ).toBool()) return windows.unexpectedError(windows.GetLastError());
     defer windows.CloseHandle(handle);
 

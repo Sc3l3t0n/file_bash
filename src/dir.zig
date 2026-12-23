@@ -251,3 +251,11 @@ test "working directory environment and CLI precedence" {
     try t.expectEqualStrings("environment directory", workingPath(null, &environ).?);
     try t.expectEqualStrings("cli directory", workingPath("cli directory", &environ).?);
 }
+
+/// Whether a Windows working directory, or fb's own when null, is a path such as
+/// `\\server\share` or `\\?\C:\work`, which `cmd.exe` cannot run in.
+pub fn isUncOrDevicePath(io: std.Io, arena: std.mem.Allocator, working_path: ?[]const u8) !bool {
+    const current = try std.process.currentPathAlloc(io, arena);
+    const absolute = try std.fs.path.resolve(arena, &.{ current, working_path orelse "." });
+    return std.mem.startsWith(u8, absolute, "\\\\");
+}

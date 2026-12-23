@@ -73,10 +73,10 @@ pub fn execute(
             try stderr.writeAll("cmd.exe runs only the first line of a multi-line command; join the lines with && or set FILE_BASH_SHELL=pwsh\n");
             return 1;
         },
-        error.UncCmdDirectory => {
+        error.UnsupportedCmdDirectory => {
             try stderr.print(
-                "cmd.exe cannot run in the UNC working directory '{s}'; map it to a drive letter or set FILE_BASH_SHELL=pwsh\n",
-                .{cwd orelse "."},
+                "cmd.exe cannot run in the working directory '{s}'; use a path with a drive letter or set FILE_BASH_SHELL=pwsh\n",
+                .{cwd orelse try std.process.currentPathAlloc(io, arena)},
             );
             return 1;
         },

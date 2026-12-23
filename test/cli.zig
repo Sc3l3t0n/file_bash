@@ -83,7 +83,14 @@ const Sandbox = struct {
             try environ.put(key, try t.environ.getAlloc(arena, key));
         };
 
-        return .{ .arena = arena, .tmp = tmp, .path = path, .fb_path = fb_path, .fixture_directory = fixture_directory, .environ = environ };
+        return .{
+            .arena = arena,
+            .tmp = tmp,
+            .path = path,
+            .fb_path = fb_path,
+            .fixture_directory = fixture_directory,
+            .environ = environ,
+        };
     }
 
     fn deinit(sandbox: *Sandbox) void {
@@ -140,6 +147,7 @@ const Sandbox = struct {
     /// Runs fb with `--json` reporting and parses the report.
     fn json(sandbox: *Sandbox, args: []const []const u8) !struct { Result, Report } {
         const result = try sandbox.fb(args);
+        if (result.stdout.len == 0) std.debug.print("fb exited with {d} without a report: {s}\n", .{ result.code, result.stderr });
         const report = try std.json.parseFromSliceLeaky(Report, sandbox.arena, result.stdout, .{});
         return .{ result, report };
     }
@@ -764,7 +772,7 @@ test "cmd refuses a UNC working directory that PowerShell accepts" {
     const refused = try sandbox.fb(&.{ "-C", share, fixture });
     try t.expectEqual(1, refused.code);
     try t.expectEqualStrings("", refused.stdout);
-    const refusal = "cmd.exe cannot run in the UNC working directory '{s}'; map it to a drive letter or set FILE_BASH_SHELL=pwsh\n";
+    const refusal = "cmd.exe cannot run in the working directory '{s}'; use a path with a drive letter or set FILE_BASH_SHELL=pwsh\n";
     try t.expectEqualStrings(try std.fmt.allocPrint(arena, refusal, .{share}), refused.stderr);
 
     // Administrative shares need an elevated user.
@@ -779,5 +787,5 @@ test "cmd refuses a UNC working directory that PowerShell accepts" {
     );
     _, const report = try sandbox.json(&.{ "--json", "-C", share, command });
     try t.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}\n", .{share}), try sandbox.read(report.stdout.path));
-    try t.expectEqualStrings(try std.fmt.allocPrint(arena, refusal, .{"."}), try sandbox.read(report.stderr.path));
+    try t.expectEqualStrings(try std.fmt.allocPrint(arena, refusal, .{share}), try sandbox.read(report.stderr.path));
 }

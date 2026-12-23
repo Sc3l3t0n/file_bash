@@ -12,13 +12,12 @@ FILE_BASH_CWD=./project fb 'zig build'
 `-C` overrides `FILE_BASH_CWD`. An unset or empty environment value inherits
 `fb`'s working directory. Relative paths resolve from where `fb` was invoked;
 paths containing spaces are supported when quoted. A mapped network drive keeps
-its drive letter on Windows. `cmd` cannot run in a UNC path such as
-`\\server\share` and fails before the command runs; map the path to a drive letter
-or use PowerShell. An empty `-C` is an argument
-error. The directory is opened before saving output, so a missing or
-inaccessible directory fails without running the command or overwriting a named
-run. This setting applies only to `run` and does not change where output is
-saved.
+its drive letter on Windows. `cmd` cannot run in a path starting with `\\`, such
+as `\\server\share`, and fails before the command runs; use a path with a drive
+letter or PowerShell. An empty `-C` is an argument error. The directory is
+opened before saving output, so a missing or inaccessible directory fails
+without running the command or overwriting a named run. This setting applies
+only to `run` and does not change where output is saved.
 
 ## Shell
 
