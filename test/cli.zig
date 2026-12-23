@@ -686,7 +686,8 @@ test "an unusable temporary directory names the variable and the path" {
     defer sandbox.deinit();
 
     const key = if (builtin.os.tag == .windows) "TMP" else "TMPDIR";
-    const commands = [_][]const []const u8{ &.{fixture}, &.{"last"}, &.{ "print", "build" }, &.{"clean"} };
+    // Every command opens the output directory the same way; one that creates it and one that does not.
+    const commands = [_][]const []const u8{ &.{fixture}, &.{"clean"} };
     for (commands) |args| {
         try sandbox.expectSetupError(key, "relative", args, key ++ " 'relative' is not an absolute path; set it to an existing directory\n");
 

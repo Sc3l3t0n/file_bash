@@ -54,11 +54,6 @@ const Target = union(enum) {
         };
     }
 
-    /// Whether `name` selects a target, regardless of the arguments after it.
-    fn isName(name: []const u8) bool {
-        return std.meta.stringToEnum(Named, name) != null or std.mem.eql(u8, name, "custom");
-    }
-
     /// Returns the instruction file path; borrows the custom path and allocates named ones.
     fn path(target: Target, arena: std.mem.Allocator, environ: *const std.process.Environ.Map) ![]const u8 {
         return switch (target) {
@@ -118,7 +113,7 @@ pub fn execute(
 
     const target = Target.parse(args) orelse {
         // The first argument can also be valid and the rest wrong; the usage covers that.
-        if (!print_requested and !Target.isName(args[0])) {
+        if (!print_requested and std.meta.stringToEnum(Named, args[0]) == null and !std.mem.eql(u8, args[0], "custom")) {
             const kind = if (std.mem.startsWith(u8, args[0], "-")) "option" else "target";
             try stderr.print("unknown {s} {s} '{s}'\n", .{ @tagName(action), kind, args[0] });
         }

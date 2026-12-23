@@ -10,25 +10,15 @@ const default_temp_path = "/tmp";
 
 const home_key = if (builtin.os.tag == .windows) "USERPROFILE" else "HOME";
 
-/// Problems with the environment or the output directory that the user has to fix.
-pub const SetupError = error{
-    TemporaryDirectoryMustBeAbsolute,
-    TemporaryDirectoryNotFound,
-    OutputDirectoryNotDirectory,
-    OutputDirectoryNotAccessible,
-    OutputDirectoryNotOwned,
-    OutputDirectoryNotPrivate,
-    HomeDirectoryNotFound,
-    HomeDirectoryMustBeAbsolute,
-};
-
-/// Explains a setup error, naming the variable or path to fix.
+/// Explains a problem with the environment or the output directory that the
+/// user has to fix, naming the variable or path. Returns false, writing
+/// nothing, for any other error.
 pub fn writeSetupError(
-    err: SetupError,
+    err: anyerror,
     arena: std.mem.Allocator,
     environ: *const std.process.Environ.Map,
     out: *std.Io.Writer,
-) !void {
+) !bool {
     switch (err) {
         error.TemporaryDirectoryMustBeAbsolute => {
             const variable = tempVariable(environ).?;
@@ -50,7 +40,10 @@ pub fn writeSetupError(
             home_key ++ " '{s}' is not an absolute path; set it to your home directory\n",
             .{environ.get(home_key).?},
         ),
+        else => return false,
     }
+
+    return true;
 }
 
 fn writeOutputError(

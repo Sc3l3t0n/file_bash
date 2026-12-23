@@ -72,16 +72,9 @@ fn writeError(
 ) !void {
     switch (err) {
         error.UnknownShell, error.UnsupportedShell => |shell_error| try shell.writeError(shell_error, environ, stderr),
-        error.TemporaryDirectoryMustBeAbsolute,
-        error.TemporaryDirectoryNotFound,
-        error.OutputDirectoryNotDirectory,
-        error.OutputDirectoryNotAccessible,
-        error.OutputDirectoryNotOwned,
-        error.OutputDirectoryNotPrivate,
-        error.HomeDirectoryNotFound,
-        error.HomeDirectoryMustBeAbsolute,
-        => |setup_error| try dir.writeSetupError(setup_error, arena, environ, stderr),
-        else => try stderr.print("fb failed with an unexpected error: {s}\n", .{@errorName(err)}),
+        else => if (!try dir.writeSetupError(err, arena, environ, stderr)) {
+            try stderr.print("fb failed with an unexpected error: {s}\n", .{@errorName(err)});
+        },
     }
 }
 
