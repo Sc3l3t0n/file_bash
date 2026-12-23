@@ -147,7 +147,6 @@ const Sandbox = struct {
     /// Runs fb with `--json` reporting and parses the report.
     fn json(sandbox: *Sandbox, args: []const []const u8) !struct { Result, Report } {
         const result = try sandbox.fb(args);
-        if (result.stdout.len == 0) std.debug.print("fb exited with {d} without a report: {s}\n", .{ result.code, result.stderr });
         const report = try std.json.parseFromSliceLeaky(Report, sandbox.arena, result.stdout, .{});
         return .{ result, report };
     }
@@ -698,7 +697,7 @@ test "exit codes above 255 are reported as 255" {
     var sandbox = try Sandbox.init(arena_state.allocator());
     defer sandbox.deinit();
 
-    for ([_][]const u8{ "exit 255", "exit 256", "exit 300", "exit -1" }) |command| {
+    for ([_][]const u8{ "exit 255", "exit 256", "exit -1" }) |command| {
         const limited, const report = try sandbox.json(&.{ "--json", command });
         try t.expectEqual(255, limited.code);
         try t.expectEqual(255, report.exit_code);

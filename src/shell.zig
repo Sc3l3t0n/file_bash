@@ -66,7 +66,7 @@ pub fn command(
         inline .sh, .bash, .zsh, .fish, .nu => |shell| .{ .argv = .{ .three = .{ @tagName(shell), "-c", source } } },
         .cmd => if (builtin.os.tag == .windows) cmdCommand(io, arena, source, cwd) else error.UnsupportedShell,
         .powershell => if (builtin.os.tag == .windows) .{ .argv = .{ .four = .{
-            try systemPath(arena, "WindowsPowerShell\\v1.0\\powershell.exe"),
+            try windows_process.systemPath(arena, "WindowsPowerShell\\v1.0\\powershell.exe"),
             "-NoProfile",
             "-Command",
             source,
@@ -83,14 +83,9 @@ fn cmdCommand(io: std.Io, arena: std.mem.Allocator, source: []const u8, cwd: ?[]
 
     const quoted = try std.fmt.allocPrint(arena, "\"{s}\"", .{line});
     return .{
-        .argv = .{ .five = .{ try systemPath(arena, "cmd.exe"), "/d", "/s", "/c", quoted } },
+        .argv = .{ .five = .{ try windows_process.systemPath(arena, "cmd.exe"), "/d", "/s", "/c", quoted } },
         .verbatim = true,
     };
-}
-
-/// Resolves a program in the Windows system directory.
-fn systemPath(arena: std.mem.Allocator, sub_path: []const u8) ![]const u8 {
-    return std.fs.path.join(arena, &.{ try windows_process.systemDirectory(arena), sub_path });
 }
 
 test "configured shell command lines" {

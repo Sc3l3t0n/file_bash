@@ -24,13 +24,13 @@ const kernel32 = struct {
     ) callconv(.winapi) windows.UINT;
 };
 
-/// Returns the absolute path of the system directory, usually `C:\Windows\System32`.
-pub fn systemDirectory(arena: std.mem.Allocator) ![]const u8 {
+/// Resolves a program in the system directory, usually `C:\Windows\System32`.
+pub fn systemPath(arena: std.mem.Allocator, sub_path: []const u8) ![]const u8 {
     var buffer: [windows.MAX_PATH]u16 = undefined;
     const len = kernel32.GetSystemDirectoryW(&buffer, buffer.len);
     if (len == 0 or len > buffer.len) return windows.unexpectedError(windows.GetLastError());
 
-    return std.unicode.wtf16LeToWtf8Alloc(arena, buffer[0..len]);
+    return std.fs.path.join(arena, &.{ try std.unicode.wtf16LeToWtf8Alloc(arena, buffer[0..len]), sub_path });
 }
 
 /// Starts `argv[0]`, an absolute path or a name found on `PATH`. `verbatim`
@@ -67,15 +67,13 @@ fn findOnPath(
     var entries = std.mem.tokenizeScalar(u8, environ.get("PATH") orelse "", std.fs.path.delimiter);
     while (entries.next()) |entry| {
         if (!std.fs.path.isAbsolute(entry)) continue;
-        var directory = std.Io.Dir.openDirAbsolute(io, entry, .{}) catch continue;
-        defer directory.close(io);
 
         for (program_extensions) |extension| {
-            const filename = try std.mem.concat(arena, u8, &.{ name, extension });
+            const path = try std.fmt.allocPrint(arena, "{s}\\{s}{s}", .{ entry, name, extension });
             // Programs from the Microsoft Store are links that only
             // `CreateProcessW` can follow.
-            const stat = directory.statFile(io, filename, .{ .follow_symlinks = false }) catch continue;
-            if (stat.kind != .directory) return try std.fs.path.join(arena, &.{ entry, filename });
+            _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch continue;
+            return path;
         }
     }
 
@@ -107,7 +105,15 @@ fn spawnVerbatim(
     defer stdin.close(io);
     const stdout = options.stdout.file;
     const stderr = options.stderr.file;
-    for ([_]std.Io.File{ stdin, stdout, stderr }) |file| try makeInheritable(file.handle);
+    for ([_]std.Io.File{ stdin, stdout, stderr }) |file| switch (windows.ntdll.NtSetInformationObject(
+        file.handle,
+        .HandleFlag,
+        &windows.OBJECT.HANDLE_FLAG{ .INHERIT = true },
+        @sizeOf(windows.OBJECT.HANDLE_FLAG),
+    )) {
+        .SUCCESS => {},
+        else => |status| return windows.unexpectedStatus(status),
+    };
 
     var startup_info = std.mem.zeroInit(windows.STARTUPINFOW, .{
         .cb = @sizeOf(windows.STARTUPINFOW),
@@ -128,12 +134,7 @@ fn spawnVerbatim(
         if (cwd) |path| path.ptr else null,
         &startup_info,
         &process_information,
-    ).toBool()) return switch (windows.GetLastError()) {
-        .FILE_NOT_FOUND, .PATH_NOT_FOUND, .DIRECTORY => error.FileNotFound,
-        .ACCESS_DENIED => error.AccessDenied,
-        .FILENAME_EXCED_RANGE => error.NameTooLong,
-        else => |err| windows.unexpectedError(err),
-    };
+    ).toBool()) return windows.unexpectedError(windows.GetLastError());
 
     return .{
         .id = process_information.hProcess,
@@ -143,18 +144,6 @@ fn spawnVerbatim(
         .stderr = null,
         .request_resource_usage_statistics = false,
     };
-}
-
-fn makeInheritable(handle: windows.HANDLE) !void {
-    switch (windows.ntdll.NtSetInformationObject(
-        handle,
-        .HandleFlag,
-        &windows.OBJECT.HANDLE_FLAG{ .INHERIT = true },
-        @sizeOf(windows.OBJECT.HANDLE_FLAG),
-    )) {
-        .SUCCESS => {},
-        else => |status| return windows.unexpectedStatus(status),
-    }
 }
 
 /// Reaps the process and reports exit codes above 255 as 255. std keeps only
