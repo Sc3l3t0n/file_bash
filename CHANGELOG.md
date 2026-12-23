@@ -11,6 +11,27 @@ All notable changes to this project are documented here. The format follows
 - `fb install --print` writes the `fb` instruction section, markers included,
   to standard output without touching any file.
 
+### Changed
+
+- With `--unlimited` and without `--timeout`, `fb` stays until the command ends
+  after a signal instead of exiting at once. It passes `SIGTERM` and `SIGHUP` on
+  to the command; Ctrl-C reaches the command from the terminal as before.
+
+### Fixed
+
+- A command run with `--timeout` on a machine with one or two CPUs no longer
+  takes the full timeout when it finishes earlier.
+- A command that exits just as its timeout or size limit fires is reported with
+  its own exit code instead of failing with `ProcessNotFound` and no saved
+  status.
+- Stopping `fb` with `SIGINT`, `SIGTERM`, or `SIGHUP` on Linux and macOS no
+  longer leaves the command running and the run's name locked. `fb` kills the
+  command, saves 128 plus the signal as its status, removes the lock, and exits
+  with that code. Signals ignored when `fb` starts, as under `nohup`, stay
+  ignored.
+- On Windows, a command with a timeout or size limit no longer keeps running
+  after `fb` is terminated. The run's lock still remains there.
+
 ## [0.2.1] - 2026-12-13
 
 ### Fixed

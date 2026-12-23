@@ -51,10 +51,10 @@ which it started; the file is removed when the run finishes. Reusing a name
 whose lock still exists fails with exit code 1 and reports how long ago the
 lock was written, so a still-running command is not clobbered. Wait for the
 run to finish. Use `--overwrite` only after confirming the lock is stale, for
-example because `fb` itself was killed or the process no longer exists; an
-overwrite while the old command is still writing corrupts its output and lets
-the old run remove the new lock when it exits. `--overwrite` requires `--name`.
-Unnamed runs use random IDs.
+example because `fb` itself was killed with `SIGKILL` or the process no longer
+exists; an overwrite while the old command is still writing corrupts its output
+and lets the old run remove the new lock when it exits. `--overwrite` requires
+`--name`. Unnamed runs use random IDs.
 `fb last`, `fb print`, and `fb clean` also work with named runs.
 
 Run `fb last` to report the latest run's output again without rerunning the
@@ -81,9 +81,10 @@ fb print --json 0123456789abcdef0123456789abcdef
 checked while the command continues. The header reads `[fb running]` with
 the time since the run started, sizes and excerpts cover the output written so
 far, JSON reports `exit_code` as `null`, and `fb` returns 0 after a note on
-stderr. A run whose `fb` process was killed keeps its lock and reports as
-running indefinitely. A run that stopped without a status and without a lock,
-because `fb` failed before the command finished, reports an error and returns 1.
+stderr. A run whose `fb` process was killed with `SIGKILL`, or stopped in any way
+on Windows, keeps its lock and reports as running indefinitely. A run that
+stopped without a status and without a lock, because `fb` failed before the
+command finished, reports an error and returns 1.
 
 Each run writes only its ID to `file_bash/last` after successfully starting the
 shell. A failed start leaves the previous run ID unchanged. The run directory
@@ -141,7 +142,7 @@ These escapes map bytes to Unicode characters for display rather than providing
 a lossless binary encoding. Both output styles stream excerpts without
 buffering the entire value. The saved files always retain the original bytes.
 
-## Timeouts and exit codes
+## Timeouts and size limits
 
 `--timeout <duration>` kills a command that runs too long. `-t` is the short
 form, and both accept a separate value or `=`:
@@ -157,9 +158,9 @@ count means seconds. A timed command is killed with `SIGKILL` once the duration
 elapses, reports the timeout on stderr, and exits with 124, matching
 `timeout(1)`. Output written before the kill stays in the files. On Linux and
 macOS, the command leads its own process group and the whole group is killed.
-On Windows, only the shell process is terminated. Without `--timeout` and with
-`--unlimited`, the command runs unbounded and keeps receiving the terminal's
-signals.
+On Windows, the shell and all processes it started are terminated. Without
+`--timeout` and with `--unlimited`, the command runs unbounded and keeps
+receiving the terminal's signals.
 
 A command whose `stdout` or `stderr` file exceeds the output size limit is
 killed the same way, reports the oversized stream on stderr and in the summary
@@ -170,6 +171,27 @@ for one run. See [Configuration](configuration.md#output-size-limit).
 ```sh
 fb run -u 'tar cf - . | base64'
 ```
+
+## Stopping fb
+
+On Linux and macOS, when `fb` receives `SIGINT`, `SIGTERM`, or `SIGHUP`, it kills
+the command's process group with `SIGKILL`, names the signal on stderr, saves and
+reports the run, and exits with 128 plus the signal: 130, 143, or 129. The lock is
+removed, so the name can be used again. A signal that was ignored when `fb`
+started, for example by `nohup`, stays ignored.
+
+A command without any limit (`--unlimited` without `--timeout`) shares `fb`'s
+process group and ends itself: `fb` passes `SIGTERM` and `SIGHUP` on to the
+shell, waits for it to exit, and then exits with the same codes. Ctrl-C reaches
+the command from the terminal, so `fb` only waits; to stop such a run from
+another process, send `SIGTERM` rather than `SIGINT`. Processes the shell started
+may survive a `SIGTERM` sent to `fb`.
+
+On Windows, stopping `fb` terminates a command that has a timeout or size limit
+together with all processes it started, but the run keeps its lock and has no
+saved status.
+
+## Exit codes
 
 The runner returns the command's exit code, or 128 plus the signal capped at
 255 when terminated by a signal. Missing or invalid arguments return 2; runner

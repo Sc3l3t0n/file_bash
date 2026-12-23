@@ -4,6 +4,7 @@ const shell = @import("shell.zig");
 const Child = @import("Child.zig");
 const Output = @import("Output.zig");
 const command = @import("command.zig");
+const interrupt = @import("interrupt.zig");
 const last = @import("last.zig");
 const limit = @import("limit.zig");
 const Lock = @import("lock.zig").Lock;
@@ -108,6 +109,10 @@ pub fn execute(
     var output_dir = try parent_dir.openDir(io, name, .{ .follow_symlinks = false });
     defer output_dir.close(io);
 
+    // From here a signal must not end fb before the lock is removed.
+    interrupt.install();
+    defer interrupt.uninstall();
+
     // A leftover lock means the previous run of this name has not finished.
     if (parsed.name != null and !parsed.overwrite) {
         const acquisition = Lock.acquire(io, output_dir) catch |err| switch (err) {
@@ -171,6 +176,9 @@ pub fn execute(
         try Output.writeSize(max_size.?, stderr);
         try stderr.print(" size limit and the command was killed; raise {s} or pass --unlimited\n", .{limit.key});
     }
+    if (status.interrupted) |signal| {
+        try stderr.print("command was stopped because fb received {s}\n", .{@tagName(signal)});
+    }
 
     try (Output.Status{
         .exit_code = status.code,
@@ -178,10 +186,41 @@ pub fn execute(
         .oversized = status.oversized,
         .duration = status.duration,
     }).save(io, output_dir);
+
+    // Writing the report blocks while nothing reads it, so a signal has to end fb.
+    var exit_on_signal = try io.concurrent(exitOnSignal, .{ io, output_dir });
+    defer exit_on_signal.cancel(io);
+
     const output = try Output.read(io, arena, output_dir, output_path, parsed.stdout, parsed.stderr);
-    try output.writeReport(io, output_dir, parsed.style, stdout);
+    output.writeReport(io, output_dir, parsed.style, stdout) catch |err| {
+        if (status.interrupted == null) return err;
+    };
+
+    if (status.interrupted) |signal| {
+        // Ctrl-C or a closed terminal may also end whatever reads the report;
+        // the exit code still names the signal.
+        stdout.flush() catch {};
+        stderr.flush() catch {};
+        exit_on_signal.cancel(io);
+        exitForSignal(io, output_dir, signal);
+    }
 
     return status.code;
+}
+
+/// Ends fb once it receives a signal; returns when canceled.
+fn exitOnSignal(io: std.Io, output_dir: std.Io.Dir) void {
+    interrupt.wait(io);
+    const signal = interrupt.take() orelse return;
+    // The run may end at the same time and cancel this task.
+    _ = io.swapCancelProtection(.blocked);
+    exitForSignal(io, output_dir, signal);
+}
+
+/// Removes the lock and exits with the code for the signal.
+fn exitForSignal(io: std.Io, output_dir: std.Io.Dir, signal: interrupt.Signal) noreturn {
+    Lock.remove(io, output_dir) catch {};
+    std.process.exit(signal.exitCode());
 }
 
 test {

@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Output = @import("Output.zig");
+const interrupt = @import("interrupt.zig");
 
 const windows = std.os.windows;
 
@@ -10,6 +11,9 @@ process: std.process.Child,
 /// Job holding a bounded command and its descendants on Windows, so a kill
 /// reaches the whole command tree; null for an unbounded run.
 job: Job,
+/// Whether the command has a timeout or a size limit and so its own process
+/// group or job.
+bounded: bool,
 timeout: ?std.Io.Duration,
 max_size: ?u64,
 /// Borrowed file receiving the command's stdout; measured while the command runs.
@@ -40,6 +44,8 @@ pub fn spawn(io: std.Io, arena: std.mem.Allocator, options: Options) !Child {
     const bounded = options.timeout != null or options.max_size != null;
     const job: Job = if (builtin.os.tag == .windows and bounded) try createJob() else null;
     errdefer closeJob(job);
+    // Ends the command when fb is stopped, because that closes the job.
+    if (job) |handle| try setKillOnClose(handle, true);
 
     var process = try std.process.spawn(io, .{
         .argv = options.argv,
@@ -50,8 +56,8 @@ pub fn spawn(io: std.Io, arena: std.mem.Allocator, options: Options) !Child {
         // The null device gives commands that read stdin end-of-file.
         .stdin = .ignore,
         // A bounded run leads its own process group so a kill reaches the
-        // whole command tree; without a bound, signals keep reaching the
-        // child.
+        // whole command tree; without a bound, the terminal's signals keep
+        // reaching the child.
         .pgid = if (builtin.os.tag == .windows or !bounded) null else 0,
         // On Windows the command joins its job before it can start descendants.
         .start_suspended = job != null,
@@ -61,6 +67,7 @@ pub fn spawn(io: std.Io, arena: std.mem.Allocator, options: Options) !Child {
     return .{
         .process = process,
         .job = job,
+        .bounded = bounded,
         .timeout = options.timeout,
         .max_size = options.max_size,
         .stdout = options.stdout,
@@ -80,6 +87,8 @@ pub const Status = struct {
     timed_out: bool = false,
     /// The stream whose file outgrew the size limit, when the command was killed for it.
     oversized: ?Output.StreamType = null,
+    /// The signal to fb that ended the command.
+    interrupted: ?interrupt.Signal = null,
     /// Time from spawn until the child was reaped.
     duration: std.Io.Duration = .zero,
 
@@ -101,31 +110,34 @@ pub const Status = struct {
         };
     }
 
-    fn fromKill(kill: Kill) Status {
-        return switch (kill) {
+    fn fromStop(reason: StopReason) Status {
+        return switch (reason) {
             .timeout => .{ .code = @backingInt(KillCode.timeout), .timed_out = true },
             .oversized => |stream| .{ .code = @backingInt(KillCode.oversized), .oversized = stream },
+            .interrupted => |signal| .{ .code = signal.exitCode(), .interrupted = signal },
         };
     }
 };
 
-/// Why fb terminated the command before it exited on its own.
-const Kill = union(enum) {
+/// Why fb ended the command, or asked an unbounded one to end.
+const StopReason = union(enum) {
     timeout,
     oversized: Output.StreamType,
+    interrupted: interrupt.Signal,
 };
 
-/// Waits for the command, terminating it when its timeout elapses or an output
-/// file outgrows the size limit first. The child is reaped in either case.
-/// Call once per spawned child.
+/// Waits for the command, terminating it when its timeout elapses, an output
+/// file outgrows the size limit, or fb receives a signal first. The child is
+/// reaped in any case. An unbounded command shares fb's process group, so the
+/// terminal's SIGINT reaches it directly; SIGHUP and SIGTERM are passed on to
+/// it, and it decides when to end. Call once per spawned child.
 pub fn wait(child: *Child, io: std.Io) !Status {
     defer closeJob(child.job);
 
-    var status: Status = if (child.timeout != null or child.max_size != null)
-        try child.waitBounded(io)
-    else
-        .fromTerm(try child.process.wait(io));
+    var status = try child.waitForEnd(io);
     status.duration = child.started.durationTo(clock.now(io));
+    // Background processes may outlive a command that finished.
+    if (child.job) |job| try setKillOnClose(job, false);
 
     return status;
 }
@@ -136,6 +148,7 @@ const Event = union(enum) {
     finished: Waited,
     expired: std.Io.Cancelable!void,
     oversized: std.Io.File.LengthError!?Output.StreamType,
+    interrupted: void,
 };
 
 fn waitProcess(io: std.Io, process: *std.process.Child) Waited {
@@ -166,45 +179,74 @@ fn watchSize(
     }
 }
 
-fn waitBounded(child: *Child, io: std.Io) !Status {
-    // The identifier is still set because the child was spawned and has not
-    // been waited on yet. Terminating uses it directly because only the
-    // pending wait may reap the child. On Windows the job stands in for the
-    // process group.
-    const id = if (builtin.os.tag == .windows) child.job.? else child.process.id.?;
+/// What `terminate` kills: the process group of a bounded command, the process
+/// of an unbounded one, or the job on Windows, where an unbounded command has
+/// none. Only valid until the child is waited on, which clears its identifier.
+fn killTarget(child: *const Child) ?std.process.Child.Id {
+    if (builtin.os.tag == .windows) return child.job;
 
-    var events: [3]Event = undefined;
+    const id = child.process.id.?;
+    return if (child.bounded) -id else id;
+}
+
+fn waitForEnd(child: *Child, io: std.Io) !Status {
+    // Taken before the wait starts, because only the pending wait may reap the child.
+    const target = child.killTarget();
+
+    var events: [4]Event = undefined;
     var select: std.Io.Select(Event) = .init(io, &events);
     defer select.cancelDiscard();
     // A command left running after an error would outlive fb and keep its
     // inherited output handles open.
-    errdefer terminate(id) catch {};
+    errdefer if (target) |id| terminate(id) catch {};
 
     try select.concurrent(.finished, waitProcess, .{ io, &child.process });
-    if (child.timeout) |timeout| select.async(.expired, expire, .{ io, timeout });
+    // Asynchronous tasks may run inline and would block here for the whole timeout.
+    if (child.timeout) |timeout| try select.concurrent(.expired, expire, .{ io, timeout });
     if (child.max_size) |max_size| {
         try select.concurrent(.oversized, watchSize, .{ io, child.stdout, child.stderr, max_size });
     }
+    try select.concurrent(.interrupted, interrupt.wait, .{io});
 
-    // Both bounds may fire before the reap completes; only the first one kills.
-    var kill: ?Kill = null;
+    // Several reasons may arise before the reap completes; only the first one counts.
+    var first: ?StopReason = null;
     while (true) {
-        const reason: Kill = switch (try select.await()) {
+        const reason: StopReason = switch (try select.await()) {
             .finished => |result| {
-                const status: Status = .fromTerm(try result);
-                return if (kill) |first| .fromKill(first) else status;
+                const term = try result;
+                // A signal received just before the command ended counts too.
+                if (first == null) if (interrupt.take()) |signal| {
+                    first = .{ .interrupted = signal };
+                };
+                const stop = first orelse return .fromTerm(term);
+                return if (stop != .interrupted and endedItself(term)) .fromTerm(term) else .fromStop(stop);
             },
             .expired => |result| expired: {
                 try result;
                 break :expired .timeout;
             },
             .oversized => |result| .{ .oversized = (try result) orelse continue },
+            .interrupted => .{ .interrupted = interrupt.take() orelse continue },
         };
-        if (kill == null) {
-            kill = reason;
-            try terminate(id);
-        }
+
+        if (!child.bounded) {
+            try forward(target.?, reason.interrupted);
+            // Later signals reach the command too.
+            try select.concurrent(.interrupted, interrupt.wait, .{io});
+        } else if (first == null) try terminate(target.?);
+        if (first == null) first = reason;
     }
+}
+
+/// Whether the command exited before the kill reached it. Windows does not
+/// tell how a process ended.
+fn endedItself(term: std.process.Child.Term) bool {
+    if (builtin.os.tag == .windows) return false;
+
+    return switch (term) {
+        .signal => |signal| signal != .KILL,
+        else => true,
+    };
 }
 
 const Override = struct { key: []const u8, value: []const u8 };
@@ -251,16 +293,35 @@ fn nonInteractive(
 /// Exit code reported for a command that fb terminated on Windows.
 const terminated_exit_code: windows.UINT = 1;
 
-/// Requests immediate termination without reaping the child. On POSIX the
-/// child's whole process group is signalled; on Windows the whole job is
-/// terminated. Either way descendants die with the child.
-fn terminate(id: std.process.Child.Id) !void {
-    switch (builtin.os.tag) {
-        .windows => if (!job_api.TerminateJobObject(id, terminated_exit_code).toBool()) {
-            return windows.unexpectedError(windows.GetLastError());
-        },
-        else => try std.posix.kill(-id, .KILL),
+/// Requests immediate termination of a `killTarget` without reaping the child.
+/// A process group or job takes the child's descendants with it.
+fn terminate(target: std.process.Child.Id) !void {
+    if (builtin.os.tag != .windows) return sendSignal(target, .KILL);
+
+    if (!job_api.TerminateJobObject(target, terminated_exit_code).toBool()) {
+        return windows.unexpectedError(windows.GetLastError());
     }
+}
+
+/// Passes a signal fb received on to an unbounded command. The terminal sends
+/// SIGINT to the command as well, and many tools abort their cleanup when they
+/// get a second one, so SIGINT is not sent again.
+fn forward(target: std.process.Child.Id, signal: interrupt.Signal) !void {
+    if (builtin.os.tag == .windows) unreachable; // Nothing is recorded there.
+
+    if (signal != .SIGINT) try sendSignal(target, signal.toPosix());
+}
+
+/// Signals a process or group; one that already ended is not an error.
+fn sendSignal(target: std.posix.pid_t, signal: std.posix.SIG) !void {
+    std.posix.kill(target, signal) catch |err| switch (err) {
+        // The child was reaped after exiting on its own.
+        error.ProcessNotFound => {},
+        // macOS reports this for a group whose processes have all exited but
+        // are not all reaped. Elsewhere the command really cannot be signalled.
+        error.PermissionDenied => if (builtin.os.tag != .macos) return err,
+        else => return err,
+    };
 }
 
 const Job = ?windows.HANDLE;
@@ -279,10 +340,58 @@ const job_api = struct {
         hJob: windows.HANDLE,
         uExitCode: windows.UINT,
     ) callconv(.winapi) windows.BOOL;
+    extern "kernel32" fn SetInformationJobObject(
+        hJob: windows.HANDLE,
+        JobObjectInformationClass: c_int,
+        lpJobObjectInformation: *const anyopaque,
+        cbJobObjectInformationLength: windows.DWORD,
+    ) callconv(.winapi) windows.BOOL;
+
+    /// Information class of `ExtendedLimitInformation`.
+    const extended_limit_information: c_int = 9;
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+    const kill_on_job_close: windows.DWORD = 0x2000;
+
+    /// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`
+    const ExtendedLimitInformation = extern struct {
+        BasicLimitInformation: extern struct {
+            PerProcessUserTimeLimit: windows.LARGE_INTEGER,
+            PerJobUserTimeLimit: windows.LARGE_INTEGER,
+            LimitFlags: windows.DWORD,
+            MinimumWorkingSetSize: windows.SIZE_T,
+            MaximumWorkingSetSize: windows.SIZE_T,
+            ActiveProcessLimit: windows.DWORD,
+            Affinity: windows.ULONG_PTR,
+            PriorityClass: windows.DWORD,
+            SchedulingClass: windows.DWORD,
+        },
+        /// `IO_COUNTERS`
+        IoInfo: [6]windows.ULONGLONG,
+        ProcessMemoryLimit: windows.SIZE_T,
+        JobMemoryLimit: windows.SIZE_T,
+        PeakProcessMemoryUsed: windows.SIZE_T,
+        PeakJobMemoryUsed: windows.SIZE_T,
+    };
 };
 
 fn createJob() !windows.HANDLE {
     return job_api.CreateJobObjectW(null, null) orelse windows.unexpectedError(windows.GetLastError());
+}
+
+/// Sets whether closing the last job handle, which also happens when fb ends,
+/// kills the processes in the job. The job has no other limits.
+fn setKillOnClose(job: windows.HANDLE, kill_on_close: bool) !void {
+    if (builtin.os.tag != .windows) return;
+
+    var limits = std.mem.zeroes(job_api.ExtendedLimitInformation);
+    if (kill_on_close) limits.BasicLimitInformation.LimitFlags = job_api.kill_on_job_close;
+
+    if (!job_api.SetInformationJobObject(
+        job,
+        job_api.extended_limit_information,
+        &limits,
+        @sizeOf(job_api.ExtendedLimitInformation),
+    ).toBool()) return windows.unexpectedError(windows.GetLastError());
 }
 
 /// Assigns the suspended process to the job and resumes it. A process that
@@ -356,4 +465,60 @@ test "child reads end-of-file from standard input" {
 
     try t.expectEqual(1, status.code);
     try t.expectEqual(0, (try stderr.stat(io)).size);
+}
+
+/// Runs `source` with `sh` in the POSIX tests, discarding its output.
+fn spawnForTest(io: std.Io, arena: std.mem.Allocator, directory: std.Io.Dir, source: []const u8, timeout: std.Io.Duration) !Child {
+    const output = try directory.createFile(io, "output", .{});
+    const environ: std.process.Environ.Map = .init(arena);
+
+    return spawn(io, arena, .{
+        .argv = &.{ "/bin/sh", "-c", source },
+        .environ = &environ,
+        .stdout = output,
+        .stderr = output,
+        .timeout = timeout,
+        .max_size = null,
+    });
+}
+
+test "a finished command does not wait for its timeout without spare CPUs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+
+    // The limit a machine with one CPU gets.
+    var threaded: std.Io.Threaded = .init(t.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var child = try spawnForTest(io, arena_state.allocator(), tmp.dir, "exit 3", .fromSeconds(5));
+    defer child.stdout.close(io);
+    const status = try child.wait(io);
+
+    try t.expectEqual(3, status.code);
+    try t.expect(!status.timed_out);
+    try t.expect(status.duration.toSeconds() < 5);
+}
+
+test "terminating a command that was already reaped succeeds" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+
+    var child = try spawnForTest(io, arena_state.allocator(), tmp.dir, "exit 3", .fromSeconds(5));
+    defer child.stdout.close(io);
+    const target = child.killTarget().?;
+    try t.expectEqual(3, (try child.wait(io)).code);
+
+    try terminate(target);
 }

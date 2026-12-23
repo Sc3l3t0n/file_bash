@@ -56,6 +56,15 @@ const Sandbox = struct {
     environ: std.process.Environ.Map,
 
     fn init(arena: std.mem.Allocator) !Sandbox {
+        // A shell starts background jobs with SIGINT ignored, and fb would keep it so.
+        if (builtin.os.tag != .windows) for ([_]std.posix.SIG{ .HUP, .INT, .TERM }) |signal| {
+            std.posix.sigaction(signal, &.{
+                .handler = .{ .handler = std.posix.SIG.DFL },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            }, null);
+        };
+
         var tmp = t.tmpDir(.{});
         errdefer tmp.cleanup();
 
@@ -97,6 +106,11 @@ const Sandbox = struct {
 
     /// Starts fb like `fb` without waiting for it; collect it with `finish`.
     fn spawn(sandbox: *Sandbox, args: []const []const u8) !std.process.Child {
+        return sandbox.spawnGroup(args, null);
+    }
+
+    /// Starts fb in the given process group; zero makes it lead a new one.
+    fn spawnGroup(sandbox: *Sandbox, args: []const []const u8, pgid: ?std.posix.pid_t) !std.process.Child {
         const argv = try std.mem.concat(sandbox.arena, []const u8, &.{ &.{sandbox.fb_path}, args });
         const stdin = try sandbox.tmp.dir.openFile(io, "stdin", .{});
         defer stdin.close(io);
@@ -108,6 +122,7 @@ const Sandbox = struct {
             .stdin = .{ .file = stdin },
             .stdout = .pipe,
             .stderr = .pipe,
+            .pgid = pgid,
         });
     }
 
@@ -140,6 +155,26 @@ const Sandbox = struct {
         const result = try sandbox.fb(args);
         const report = try std.json.parseFromSliceLeaky(Report, sandbox.arena, result.stdout, .{});
         return .{ result, report };
+    }
+
+    /// Path of a file in the directory of the named run, which need not exist yet.
+    fn runPath(sandbox: *Sandbox, name: []const u8, file: []const u8) ![]const u8 {
+        // Every run shares one parent directory, so any report tells where it is.
+        _, const report = try sandbox.json(&.{ "--json", fixture });
+        return std.fs.path.join(sandbox.arena, &.{ std.fs.path.dirname(report.directory()).?, name, file });
+    }
+
+    /// Waits until the file exists and starts with `prefix`.
+    fn waitForPrefix(sandbox: *Sandbox, path: []const u8, prefix: []const u8) !void {
+        for (0..1000) |_| {
+            const content = sandbox.read(path) catch |err| switch (err) {
+                error.FileNotFound => "",
+                else => return err,
+            };
+            if (content.len > 0 and std.mem.startsWith(u8, content, prefix)) return;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return error.TimedOut;
     }
 
     fn read(sandbox: *Sandbox, path: []const u8) ![]const u8 {
@@ -446,6 +481,211 @@ test "only one of several concurrent runs of a name starts its command" {
     );
     const lock_path = try std.fs.path.join(sandbox.arena, &.{ report.directory(), "lock" });
     try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, lock_path, .{}));
+}
+
+test "stopping fb stops its command" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const stdout_path = try sandbox.runPath("stopped", "stdout");
+    var child = try sandbox.spawn(&.{ "-n", "stopped", fixture ++ " --out started --sleep 2 --out late" });
+    sandbox.waitForPrefix(stdout_path, "started") catch |err| {
+        child.kill(io);
+        return err;
+    };
+    // Sends SIGTERM on Linux and macOS and terminates fb outright on Windows.
+    child.kill(io);
+
+    try io.sleep(.fromSeconds(3), .awake);
+    try t.expectEqualStrings("started", std.mem.trimEnd(u8, try sandbox.read(stdout_path), "\n"));
+}
+
+test "a background process outlives a command that finished" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const background = fixture ++ " --sleep 1 --out late";
+    const result = try sandbox.fb(&.{
+        "-n",
+        "background",
+        if (builtin.os.tag == .windows) "start /b " ++ background else background ++ " &",
+    });
+    try t.expectEqual(0, result.code);
+    try sandbox.waitForPrefix(try sandbox.runPath("background", "stdout"), "late");
+}
+
+test "a signal to fb kills the command and saves 128 plus the signal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const cases = [_]struct { signal: std.posix.SIG, name: []const u8, code: u8 }{
+        .{ .signal = .HUP, .name = "SIGHUP", .code = 129 },
+        .{ .signal = .INT, .name = "SIGINT", .code = 130 },
+        .{ .signal = .TERM, .name = "SIGTERM", .code = 143 },
+    };
+    for (cases) |case| {
+        const stdout_path = try sandbox.runPath(case.name, "stdout");
+        // The second command keeps the shell from replacing itself with the fixture.
+        var child = try sandbox.spawn(&.{ "-n", case.name, fixture ++ " --out started --sleep 2 --out late; exit 3" });
+        defer child.kill(io);
+        try sandbox.waitForPrefix(stdout_path, "started\n");
+        try std.posix.kill(child.id.?, case.signal);
+
+        const result = try sandbox.finish(&child);
+        try t.expectEqual(case.code, result.code);
+        try t.expectEqualStrings(
+            try std.fmt.allocPrint(sandbox.arena, "command was stopped because fb received {s}\n", .{case.name}),
+            result.stderr,
+        );
+        const printed, const report = try sandbox.json(&.{ "print", "--json", case.name });
+        try t.expectEqual(case.code, printed.code);
+        try t.expectEqual(case.code, report.exit_code);
+        try t.expect(!report.timed_out);
+    }
+
+    try io.sleep(.fromSeconds(3), .awake);
+    for (cases) |case| {
+        try t.expectEqualStrings("started\n", try sandbox.read(try sandbox.runPath(case.name, "stdout")));
+        const rerun = try sandbox.fb(&.{ "-n", case.name, fixture ++ " --out again" });
+        try t.expectEqual(0, rerun.code);
+    }
+}
+
+test "a signal right before the command finishes still decides the status" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    // The sleep ends fb's first look for a signal before the command sends one.
+    const result, const report = try sandbox.json(&.{ "--json", "-n", "late", "sleep 0.03; kill -TERM $PPID; exit 7" });
+    try t.expectEqual(143, result.code);
+    try t.expectEqual(143, report.exit_code);
+    const printed = try sandbox.fb(&.{ "print", "late" });
+    try t.expectEqual(143, printed.code);
+}
+
+test "a signal sets the exit code when nothing reads the report anymore" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const stdout_path = try sandbox.runPath("closed", "stdout");
+    var child = try sandbox.spawn(&.{ "-n", "closed", fixture ++ " --out started --hang" });
+    defer child.kill(io);
+    try sandbox.waitForPrefix(stdout_path, "started\n");
+    child.stdout.?.close(io);
+    child.stdout = null;
+    child.stderr.?.close(io);
+    child.stderr = null;
+    try std.posix.kill(child.id.?, .INT);
+
+    try t.expectEqual(std.process.Child.Term{ .exited = 130 }, try child.wait(io));
+    const rerun = try sandbox.fb(&.{ "-n", "closed", fixture ++ " --out again" });
+    try t.expectEqual(0, rerun.code);
+}
+
+test "a signal ignored when fb started stays ignored" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const stdout_path = try sandbox.runPath("nohup", "stdout");
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.HUP, &.{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    }, &previous);
+    var child = child: {
+        defer std.posix.sigaction(.HUP, &previous, null);
+        break :child try sandbox.spawn(&.{ "-n", "nohup", fixture ++ " --out started --sleep 1 --out done" });
+    };
+    defer child.kill(io);
+    try sandbox.waitForPrefix(stdout_path, "started\n");
+    try std.posix.kill(child.id.?, .HUP);
+
+    const result = try sandbox.finish(&child);
+    try t.expectEqual(0, result.code);
+    try t.expectEqualStrings("started\ndone\n", try sandbox.read(stdout_path));
+}
+
+test "an unlimited command ends itself after a signal to fb" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    // Every signal the command gets adds a line; the loop then ends on its own.
+    const source =
+        \\trap 'echo caught; stop=1' INT TERM
+        \\echo started
+        \\until [ "$stop" ]; do sleep 0.1; done
+        \\sleep 0.3
+        \\exit 0
+    ;
+    const cases = [_]struct { name: []const u8, signal: std.posix.SIG, to_group: bool, code: u8 }{
+        // A terminal sends Ctrl-C to fb and the command alike.
+        .{ .name = "terminal", .signal = .INT, .to_group = true, .code = 130 },
+        .{ .name = "forwarded", .signal = .TERM, .to_group = false, .code = 143 },
+    };
+    for (cases) |case| {
+        const stdout_path = try sandbox.runPath(case.name, "stdout");
+        var child = try sandbox.spawnGroup(&.{ "-u", "-n", case.name, source }, 0);
+        defer child.kill(io);
+        try sandbox.waitForPrefix(stdout_path, "started\n");
+        try std.posix.kill(if (case.to_group) -child.id.? else child.id.?, case.signal);
+
+        const result = try sandbox.finish(&child);
+        try t.expectEqual(case.code, result.code);
+        try t.expectEqualStrings("started\ncaught\n", try sandbox.read(stdout_path));
+        const printed = try sandbox.fb(&.{ "print", case.name });
+        try t.expectEqual(case.code, printed.code);
+        const rerun = try sandbox.fb(&.{ "-n", case.name, fixture ++ " --out again" });
+        try t.expectEqual(0, rerun.code);
+    }
+}
+
+test "a signal ends fb while its report waits for a reader" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const stdout_path = try sandbox.runPath("unread", "stdout");
+    // The excerpt is larger than a pipe holds, and nothing reads it before the signal.
+    var child = try sandbox.spawn(&.{ "-n", "unread", "--tail", "1", fixture ++ " --out-bytes 1000000 --exit 5" });
+    defer child.kill(io);
+    try sandbox.waitForPrefix(stdout_path, "x");
+    try io.sleep(.fromMilliseconds(500), .awake);
+    try std.posix.kill(child.id.?, .TERM);
+
+    const term = try child.wait(io);
+    try t.expectEqual(std.process.Child.Term{ .exited = 143 }, term);
+    const printed = try sandbox.fb(&.{ "print", "unread" });
+    try t.expectEqual(5, printed.code);
+    const rerun = try sandbox.fb(&.{ "-n", "unread", fixture ++ " --out again" });
+    try t.expectEqual(0, rerun.code);
 }
 
 test "last and print report saved runs until clean removes them" {
