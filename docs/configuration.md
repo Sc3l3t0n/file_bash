@@ -51,7 +51,8 @@ FILE_BASH_MAX_SIZE=4096 fb 'make'
 
 The value is a positive integer with an optional `K`, `M`, or `G` suffix
 (powers of 1024); a bare integer means bytes. An unset or empty value uses the
-default; any other invalid value is an error and the command does not run.
+default; any other invalid value is an error and the command does not run,
+unless `--unlimited` is given.
 
 Pass `--unlimited` (short form `-u`) to disable the limit for one run, for
 example when a command is expected to produce huge output and must not be
