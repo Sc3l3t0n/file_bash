@@ -1,6 +1,8 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const command = @import("command.zig");
+const dir = @import("dir.zig");
+const shell = @import("shell.zig");
 const run = @import("run.zig");
 const last = @import("last.zig");
 const print = @import("print.zig");
@@ -44,7 +46,7 @@ pub fn main(init: std.process.Init) void {
     const arena = init.arena.allocator();
 
     const code = dispatch(init.io, arena, init.minimal.args, init.environ_map, stdout, stderr) catch |err| {
-        stderr.print("command failed: {s}\n", .{@errorName(err)}) catch {};
+        writeError(err, arena, init.environ_map, stderr) catch {};
         stderr.flush() catch {};
         std.process.exit(1);
     };
@@ -59,6 +61,28 @@ pub fn main(init: std.process.Init) void {
     };
 
     std.process.exit(code);
+}
+
+/// Explains a setup problem; any other error is an internal failure of fb, not of the user's command.
+fn writeError(
+    err: anyerror,
+    arena: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    stderr: *std.Io.Writer,
+) !void {
+    switch (err) {
+        error.UnknownShell, error.UnsupportedShell => |shell_error| try shell.writeError(shell_error, environ, stderr),
+        error.TemporaryDirectoryMustBeAbsolute,
+        error.TemporaryDirectoryNotFound,
+        error.OutputDirectoryNotDirectory,
+        error.OutputDirectoryNotAccessible,
+        error.OutputDirectoryNotOwned,
+        error.OutputDirectoryNotPrivate,
+        error.HomeDirectoryNotFound,
+        error.HomeDirectoryMustBeAbsolute,
+        => |setup_error| try dir.writeSetupError(setup_error, arena, environ, stderr),
+        else => try stderr.print("fb failed with an unexpected error: {s}\n", .{@errorName(err)}),
+    }
 }
 
 fn dispatch(
@@ -91,30 +115,8 @@ fn dispatch(
         .last => last.execute(io, arena, parsed.args, environ, stdout, stderr),
         .print => print.execute(io, arena, parsed.args, environ, stdout, stderr),
         .clean => clean.execute(io, arena, parsed.args, environ, stdout, stderr),
-        .install, .uninstall => blk: {
-            if (parsed.command == .install and parsed.args.len == 1 and std.mem.eql(u8, parsed.args[0], "--print")) {
-                try stdout.writeAll(instruction.section_with_markers);
-                break :blk 0;
-            }
-
-            const target = instruction.Target.parse(parsed.args) orelse {
-                try stderr.writeAll(usage);
-                break :blk 2;
-            };
-
-            const path = try target.path(arena, environ);
-            const result = try instruction.update(io, arena, path, parsed.command == .install);
-            const message = switch (result) {
-                .added => "Added fb instructions to",
-                .updated => "Updated fb instructions in",
-                .removed => "Removed fb instructions from",
-                .unchanged => "No changes to fb instructions in",
-            };
-
-            try stdout.print("{s} {s}\n", .{ message, path });
-
-            break :blk 0;
-        },
+        .install => instruction.execute(io, arena, .install, parsed.args, environ, stdout, stderr),
+        .uninstall => instruction.execute(io, arena, .uninstall, parsed.args, environ, stdout, stderr),
     };
 }
 

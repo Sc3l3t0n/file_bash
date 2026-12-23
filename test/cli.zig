@@ -146,6 +146,42 @@ const Sandbox = struct {
         return std.Io.Dir.cwd().readFileAlloc(io, path, sandbox.arena, .unlimited);
     }
 
+    /// Expects fb to exit with 1 and to print exactly `message` on stderr.
+    fn expectFailure(sandbox: *Sandbox, args: []const []const u8, message: []const u8) !void {
+        const result = try sandbox.fb(args);
+        try t.expectEqualStrings(message, result.stderr);
+        try t.expectEqualStrings("", result.stdout);
+        try t.expectEqual(1, result.code);
+    }
+
+    /// Like `expectFailure`, with one environment variable changed for this call.
+    fn expectSetupError(
+        sandbox: *Sandbox,
+        key: []const u8,
+        value: []const u8,
+        args: []const []const u8,
+        message: []const u8,
+    ) !void {
+        const previous = sandbox.environ.get(key);
+        const saved = if (previous) |text| try sandbox.arena.dupe(u8, text) else null;
+        try sandbox.environ.put(key, value);
+        try sandbox.expectFailure(args, message);
+        if (saved) |text| try sandbox.environ.put(key, text) else _ = sandbox.environ.swapRemove(key);
+    }
+
+    /// Creates a file link; skips the test where Windows does not permit it.
+    fn link(sandbox: *Sandbox, target: []const u8, path: []const u8) !void {
+        sandbox.tmp.dir.symLink(io, target, path, .{}) catch |err| {
+            if (builtin.os.tag == .windows and (err == error.AccessDenied or err == error.PermissionDenied)) return error.SkipZigTest;
+            return err;
+        };
+    }
+
+    fn expectLink(sandbox: *Sandbox, path: []const u8) !void {
+        const stat = try sandbox.tmp.dir.statFile(io, path, .{ .follow_symlinks = false });
+        try t.expectEqual(.sym_link, stat.kind);
+    }
+
     /// Replaces the run directory with `<run>` and the duration with `<time>`.
     /// The run directory must lie under the sandbox's temporary directory.
     fn normalize(sandbox: *Sandbox, text: []const u8, run_directory: []const u8) ![]const u8 {
@@ -568,11 +604,223 @@ test "install --print writes the section install adds, without writing a file" {
     try t.expectEqual(0, alias.code);
     try t.expectEqualStrings(printed.stdout, alias.stdout);
 
-    const help = try sandbox.fb(&.{"--help"});
+    const help = try sandbox.fb(&.{ "install", "--help" });
     const with_target = try sandbox.fb(&.{ "install", "--print", "claude" });
     try t.expectEqual(2, with_target.code);
     try t.expectEqualStrings("", with_target.stdout);
     try t.expectEqualStrings(help.stdout, with_target.stderr);
+}
+
+test "install and uninstall update the target of a linked instruction file and keep every link" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+    const directory = sandbox.tmp.dir;
+
+    const target = "dot/CLAUDE.md";
+    const first_link = ".claude/CLAUDE.md";
+    const second_link = "links/CLAUDE.md";
+    const original = "own rules\n";
+    inline for (.{ "dot", ".claude", "links" }) |name| try directory.createDirPath(io, name);
+    try directory.writeFile(io, .{ .sub_path = target, .data = original });
+    if (builtin.os.tag != .windows) try directory.setFilePermissions(io, target, .fromMode(0o640), .{});
+    try sandbox.link("../links/CLAUDE.md", first_link);
+    try sandbox.link("../dot/CLAUDE.md", second_link);
+
+    const printed = try sandbox.fb(&.{ "install", "--print" });
+    const with_section = try std.mem.concat(sandbox.arena, u8, &.{ original, printed.stdout });
+    inline for (.{ .{ "install", with_section }, .{ "uninstall", original } }) |case| {
+        const result = try sandbox.fb(&.{ case[0], "claude" });
+        try t.expectEqualStrings("", result.stderr);
+        try t.expectEqual(0, result.code);
+        try sandbox.expectLink(first_link);
+        try sandbox.expectLink(second_link);
+        try t.expectEqualStrings(case[1], try directory.readFileAlloc(io, target, sandbox.arena, .unlimited));
+        if (builtin.os.tag != .windows) {
+            const stat = try directory.statFile(io, target, .{ .follow_symlinks = false });
+            try t.expectEqual(0o640, stat.permissions.toMode() & 0o777);
+        }
+    }
+}
+
+test "install and uninstall refuse a dangling link and leave it alone" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+    try sandbox.link("missing.md", "RULES.md");
+
+    for ([_][]const u8{ "install", "uninstall" }) |command| {
+        try sandbox.expectFailure(
+            &.{ command, "custom", "RULES.md" },
+            "instruction file 'RULES.md' is a symbolic link to a missing file; create the file it points to or remove the link\n",
+        );
+        try sandbox.expectLink("RULES.md");
+        try t.expectError(error.FileNotFound, sandbox.tmp.dir.access(io, "missing.md", .{}));
+    }
+}
+
+test "an invalid shell setting names the variable, the value, and the accepted shells" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const accepted = "use sh, bash, zsh, fish, nu, " ++
+        (if (builtin.os.tag == .windows) "cmd, powershell, or pwsh" else "or pwsh") ++ "\n";
+    try sandbox.expectSetupError("FILE_BASH_SHELL", "ksh", &.{fixture}, "FILE_BASH_SHELL 'ksh' is not a supported shell; " ++ accepted);
+    if (builtin.os.tag != .windows) for ([_][]const u8{ "cmd", "powershell" }) |shell| {
+        try sandbox.expectSetupError("FILE_BASH_SHELL", shell, &.{fixture}, try std.fmt.allocPrint(
+            sandbox.arena,
+            "FILE_BASH_SHELL '{s}' is available only on Windows; {s}",
+            .{ shell, accepted },
+        ));
+    };
+}
+
+test "an unusable temporary directory names the variable and the path" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const key = if (builtin.os.tag == .windows) "TMP" else "TMPDIR";
+    const commands = [_][]const []const u8{ &.{fixture}, &.{"last"}, &.{ "print", "build" }, &.{"clean"} };
+    for (commands) |args| {
+        try sandbox.expectSetupError(key, "relative", args, key ++ " 'relative' is not an absolute path; set it to an existing directory\n");
+
+        // A path that does not exist, and one that is a file.
+        for ([_][]const u8{ "missing", "stdin" }) |name| {
+            const path = try std.fs.path.join(sandbox.arena, &.{ sandbox.path, name });
+            try sandbox.expectSetupError(key, path, args, try std.fmt.allocPrint(
+                sandbox.arena,
+                key ++ " '{s}' is not an existing directory; create it or set another one\n",
+                .{path},
+            ));
+        }
+    }
+
+    if (builtin.os.tag == .windows) {
+        try sandbox.environ.put("TEMP", "");
+        try sandbox.expectSetupError("TMP", "", &.{fixture}, "TMP and TEMP are not set; set one to an existing directory\n");
+    }
+}
+
+test "an output directory that is not private names the path and the problem" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    _, const report = try sandbox.json(&.{ "--json", fixture });
+    const path = std.fs.path.dirname(report.directory()).?;
+    const name = std.fs.path.basename(path);
+    const directory = sandbox.tmp.dir;
+
+    try directory.setFilePermissions(io, name, .fromMode(0o755), .{});
+    try sandbox.expectFailure(&.{fixture}, try std.fmt.allocPrint(
+        sandbox.arena,
+        "output directory '{s}' is accessible to other users; restrict it with chmod 700\n",
+        .{path},
+    ));
+
+    try directory.deleteTree(io, name);
+    try directory.writeFile(io, .{ .sub_path = name, .data = "" });
+    const not_directory = try std.fmt.allocPrint(
+        sandbox.arena,
+        "output directory '{s}' is a symbolic link or a file, not a directory; remove it\n",
+        .{path},
+    );
+    try sandbox.expectFailure(&.{fixture}, not_directory);
+    try directory.deleteFile(io, name);
+    try directory.symLink(io, ".", name, .{ .is_directory = true });
+    try sandbox.expectFailure(&.{"clean"}, not_directory);
+}
+
+test "install and uninstall explain why they cannot edit an instruction file" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const home = if (builtin.os.tag == .windows) "USERPROFILE" else "HOME";
+    const broken = "own rules\n<!-- fb:begin -->\n";
+    try sandbox.tmp.dir.writeFile(io, .{ .sub_path = "RULES.md", .data = broken });
+
+    for ([_][]const u8{ "install", "uninstall" }) |command| {
+        try sandbox.expectFailure(
+            &.{ command, "custom", "RULES.md" },
+            "instruction file 'RULES.md' has broken fb markers; keep one '<!-- fb:begin -->' followed by one " ++
+                "'<!-- fb:end -->', or remove all of them, then try again\n",
+        );
+        try t.expectEqualStrings(broken, try sandbox.tmp.dir.readFileAlloc(io, "RULES.md", sandbox.arena, .unlimited));
+
+        try sandbox.expectSetupError(home, "", &.{ command, "claude" }, home ++ " is not set; set it to your home directory\n");
+        try sandbox.expectSetupError(home, "relative", &.{command}, home ++ " 'relative' is not an absolute path; set it to your home directory\n");
+
+        const unreadable = try sandbox.fb(&.{ command, "custom", "." });
+        try t.expectEqual(1, unreadable.code);
+        const prefix = try std.fmt.allocPrint(sandbox.arena, "cannot {s} fb instructions in '.': ", .{command});
+        try t.expect(std.mem.startsWith(u8, unreadable.stderr, prefix));
+    }
+}
+
+test "install and uninstall print help and name an unknown target" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    for ([_][]const u8{ "install", "uninstall" }) |command| {
+        const help = try sandbox.fb(&.{ command, "--help" });
+        try t.expectEqual(0, help.code);
+        try t.expectEqualStrings("", help.stderr);
+        try t.expect(std.mem.startsWith(u8, help.stdout, "Usage: fb install|init|uninstall "));
+
+        const short = try sandbox.fb(&.{ command, "-h" });
+        try t.expectEqual(0, short.code);
+        try t.expectEqualStrings(help.stdout, short.stdout);
+
+        const unknown = try sandbox.fb(&.{ command, "gemini" });
+        try t.expectEqual(2, unknown.code);
+        try t.expectEqualStrings("", unknown.stdout);
+        try t.expectEqualStrings(
+            try std.fmt.allocPrint(sandbox.arena, "unknown {s} target 'gemini'\n{s}", .{ command, help.stdout }),
+            unknown.stderr,
+        );
+    }
+}
+
+test "-- ends the options of run and print" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const command = fixture ++ " --out hello";
+    for ([_][]const []const u8{
+        &.{ "--", command },
+        &.{ "run", "--", command },
+        &.{ "-n", "build", "--", command },
+        &.{ "print", "--", "build" },
+    }) |args| {
+        const result = try sandbox.fb(args);
+        try t.expectEqualStrings("", result.stderr);
+        try t.expectEqual(0, result.code);
+        try t.expect(std.mem.indexOf(u8, result.stdout, "command: " ++ command ++ "\n") != null);
+    }
+
+    // A command that starts with a dash is passed to the shell, which cannot run it.
+    const dashed = try sandbox.fb(&.{ "--", "--bogus" });
+    try t.expect(dashed.code != 0);
+    try t.expect(std.mem.indexOf(u8, dashed.stdout, "command: --bogus\n") != null);
+
+    const missing = try sandbox.fb(&.{"--"});
+    try t.expectEqual(2, missing.code);
+    try t.expect(std.mem.startsWith(u8, missing.stderr, "missing command; "));
 }
 
 test "invalid arguments report the problem and exit with 2" {

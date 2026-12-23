@@ -270,6 +270,11 @@ pub const Run = struct {
 
         while (rest.len > 0 and std.mem.startsWith(u8, rest[0], "-")) {
             const flag = rest[0];
+            if (std.mem.eql(u8, flag, "--")) {
+                rest = rest[1..];
+                break;
+            }
+
             const separator = std.mem.indexOfScalar(u8, flag, '=');
             const name = flag[0 .. separator orelse flag.len];
             if (diag) |d| d.* = .{ .argument = name, .command = command };

@@ -27,7 +27,7 @@ const Argv = union(enum) {
     }
 };
 
-pub fn command(environ: *const std.process.Environ.Map, source: []const u8) !Argv {
+pub fn command(environ: *const std.process.Environ.Map, source: []const u8) Error!Argv {
     const configured = environ.get(environment_name) orelse "";
     const selected: Shell = if (configured.len == 0)
         default_shell
@@ -46,6 +46,20 @@ pub fn command(environ: *const std.process.Environ.Map, source: []const u8) !Arg
             error.UnsupportedShell,
         .pwsh => .{ .four = .{ "pwsh", "-NoProfile", "-Command", source } },
     };
+}
+
+pub const Error = error{ UnknownShell, UnsupportedShell };
+
+/// Explains why `command` rejected the configured shell.
+pub fn writeError(err: Error, environ: *const std.process.Environ.Map, out: *std.Io.Writer) !void {
+    try out.print(environment_name ++ " '{s}' is {s}; use sh, bash, zsh, fish, nu, {s}\n", .{
+        environ.get(environment_name).?,
+        switch (err) {
+            error.UnknownShell => "not a supported shell",
+            error.UnsupportedShell => "available only on Windows",
+        },
+        if (builtin.os.tag == .windows) "cmd, powershell, or pwsh" else "or pwsh",
+    });
 }
 
 test "configured shell command lines" {
