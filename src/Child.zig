@@ -1,6 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Output = @import("Output.zig");
+const shell = @import("shell.zig");
+const windows_process = @import("windows_process.zig");
 
 const windows = std.os.windows;
 
@@ -20,9 +22,9 @@ stderr: std.Io.File,
 started: std.Io.Timestamp,
 
 pub const Options = struct {
-    argv: []const []const u8,
-    /// Borrowed directory handle; the caller retains ownership.
-    cwd: ?std.Io.Dir = null,
+    command: shell.Command,
+    /// Relative paths resolve from fb's working directory, which null inherits.
+    cwd: ?[]const u8 = null,
     /// Inherited by the child after the non-interactive overrides are applied.
     environ: *const std.process.Environ.Map,
     stdout: std.Io.File,
@@ -41,9 +43,11 @@ pub fn spawn(io: std.Io, arena: std.mem.Allocator, options: Options) !Child {
     const job: Job = if (builtin.os.tag == .windows and bounded) try createJob() else null;
     errdefer closeJob(job);
 
-    var process = try std.process.spawn(io, .{
-        .argv = options.argv,
-        .cwd = if (options.cwd) |cwd| .{ .dir = cwd } else .inherit,
+    const spawn_options: std.process.SpawnOptions = .{
+        .argv = options.command.argv.slice(),
+        // Windows would turn a directory handle on a mapped network drive into
+        // a UNC path.
+        .cwd = if (options.cwd) |path| .{ .path = path } else .inherit,
         .environ_map = &environ,
         .stdout = .{ .file = options.stdout },
         .stderr = .{ .file = options.stderr },
@@ -55,7 +59,11 @@ pub fn spawn(io: std.Io, arena: std.mem.Allocator, options: Options) !Child {
         .pgid = if (builtin.os.tag == .windows or !bounded) null else 0,
         // On Windows the command joins its job before it can start descendants.
         .start_suspended = job != null,
-    });
+    };
+    var process = if (builtin.os.tag == .windows)
+        try windows_process.spawn(io, arena, spawn_options, options.command.verbatim)
+    else
+        try std.process.spawn(io, spawn_options);
     if (job) |handle| try joinJob(io, handle, &process);
 
     return .{
@@ -124,7 +132,7 @@ pub fn wait(child: *Child, io: std.Io) !Status {
     var status: Status = if (child.timeout != null or child.max_size != null)
         try child.waitBounded(io)
     else
-        .fromTerm(try child.process.wait(io));
+        .fromTerm(try waitProcess(io, &child.process));
     status.duration = child.started.durationTo(clock.now(io));
 
     return status;
@@ -139,7 +147,7 @@ const Event = union(enum) {
 };
 
 fn waitProcess(io: std.Io, process: *std.process.Child) Waited {
-    return process.wait(io);
+    return if (builtin.os.tag == .windows) windows_process.wait(io, process) else process.wait(io);
 }
 
 fn expire(io: std.Io, timeout: std.Io.Duration) std.Io.Cancelable!void {
@@ -345,7 +353,7 @@ test "child reads end-of-file from standard input" {
 
     // `read` reports a bad descriptor on stderr when stdin is closed.
     var child = try spawn(io, arena, .{
-        .argv = &.{ "/bin/sh", "-c", "read -r line" },
+        .command = .{ .argv = .{ .three = .{ "/bin/sh", "-c", "read -r line" } } },
         .environ = &environ,
         .stdout = stdout,
         .stderr = stderr,

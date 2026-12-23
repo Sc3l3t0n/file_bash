@@ -172,7 +172,8 @@ fb run -u 'tar cf - . | base64'
 ```
 
 The runner returns the command's exit code, or 128 plus the signal capped at
-255 when terminated by a signal. Missing or invalid arguments return 2; runner
+255 when terminated by a signal. Windows exit codes above 255, including
+negative ones, are reported as 255. Missing or invalid arguments return 2; runner
 errors return 1.
 
 Print the program version with `fb --version` or `fb -v`.
