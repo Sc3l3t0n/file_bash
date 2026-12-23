@@ -11,7 +11,10 @@ FILE_BASH_CWD=./project fb 'zig build'
 
 `-C` overrides `FILE_BASH_CWD`. An unset or empty environment value inherits
 `fb`'s working directory. Relative paths resolve from where `fb` was invoked;
-paths containing spaces are supported when quoted. An empty `-C` is an argument
+paths containing spaces are supported when quoted. A mapped network drive keeps
+its drive letter on Windows. `cmd` cannot run in a UNC path such as
+`\\server\share` and fails before the command runs; map the path to a drive letter
+or use PowerShell. An empty `-C` is an argument
 error. The directory is opened before saving output, so a missing or
 inaccessible directory fails without running the command or overwriting a named
 run. This setting applies only to `run` and does not change where output is
@@ -32,7 +35,15 @@ An unset or empty value uses the platform default. An unknown value is an error.
 `cmd` and `powershell` are available only on Windows; `pwsh` is cross-platform.
 An unknown value, or a Windows-only shell on another platform, fails before the
 command runs and leaves a named run's saved output and `fb last` unchanged.
-The selected shell must be available on `PATH`.
+
+On Windows, `cmd` and `powershell` run from the system directory (usually
+`C:\Windows\System32`). Every other shell must be available on `PATH`. Windows
+ignores relative `PATH` entries and never looks for the shell in the working
+directory.
+
+`cmd` runs only the first line of its source, so a multi-line command fails
+before it runs and leaves saved output unchanged. Join the lines with `&&` or
+set `FILE_BASH_SHELL=pwsh`. Trailing line breaks are allowed.
 
 ## Output size limit
 

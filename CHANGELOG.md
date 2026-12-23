@@ -11,6 +11,24 @@ All notable changes to this project are documented here. The format follows
 - `fb install --print` writes the `fb` instruction section, markers included,
   to standard output without touching any file.
 
+### Security
+
+- On Windows, fb no longer looks for the shell in the working directory, where
+  an untrusted checkout could plant one. `cmd` and `powershell` run from the
+  system directory; other shells are found only through absolute `PATH` entries.
+
+### Fixed
+
+- Double quotes reach `cmd.exe` unchanged, so quoted arguments and quoted
+  program paths work.
+- A multi-line command under `cmd.exe` fails before saved output is touched
+  instead of running only its first line.
+- Windows exit codes above 255 are reported as 255 instead of being cut to
+  8 bits, which turned `exit 256` into success.
+- `-C` and `FILE_BASH_CWD` on a mapped network drive run the command there
+  instead of in the Windows directory. `cmd.exe` in a UNC path fails with an
+  error.
+
 ## [0.2.1] - 2026-12-13
 
 ### Fixed

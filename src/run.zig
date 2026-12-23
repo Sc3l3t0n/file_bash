@@ -64,9 +64,26 @@ pub fn execute(
         return 0;
     }
 
-    var cwd: ?std.Io.Dir = null;
-    if (dir.workingPath(parsed.cwd, environ)) |path| {
-        cwd = std.Io.Dir.cwd().openDir(io, path, .{}) catch |err| {
+    const cwd = dir.workingPath(parsed.cwd, environ);
+
+    // The shell, working directory, and limit are checked before any file is
+    // touched so an invalid one never overwrites a named run.
+    const shell_command = shell.command(io, arena, environ, parsed.source, cwd) catch |err| switch (err) {
+        error.MultiLineCmdCommand => {
+            try stderr.writeAll("cmd.exe runs only the first line of a multi-line command; join the lines with && or set FILE_BASH_SHELL=pwsh\n");
+            return 1;
+        },
+        error.UncCmdDirectory => {
+            try stderr.print(
+                "cmd.exe cannot run in the UNC working directory '{s}'; map it to a drive letter or set FILE_BASH_SHELL=pwsh\n",
+                .{cwd orelse "."},
+            );
+            return 1;
+        },
+        else => return err,
+    };
+    if (cwd) |path| {
+        const opened = std.Io.Dir.cwd().openDir(io, path, .{}) catch |err| {
             try stderr.print("working directory '{s}' from '{s}': {s}\n", .{
                 path,
                 if (parsed.cwd != null) "-C" else "FILE_BASH_CWD",
@@ -74,10 +91,8 @@ pub fn execute(
             });
             return 1;
         };
+        opened.close(io);
     }
-    defer if (cwd) |opened| opened.close(io);
-
-    // Resolved before any file is touched so an invalid limit or shell never overwrites a named run.
     const max_size: ?u64 = if (parsed.unlimited) null else limit.maxSize(environ) catch {
         try stderr.print(
             "invalid {s} '{s}'; use a positive integer with an optional K, M, or G suffix (for example, 256M)\n",
@@ -85,7 +100,6 @@ pub fn execute(
         );
         return 1;
     };
-    const shell_argv = try shell.command(environ, parsed.source);
 
     // Keep each run's files together and leave them available after exit.
     var random_name: [32]u8 = undefined;
@@ -147,7 +161,7 @@ pub fn execute(
     }
 
     var child = try Child.spawn(io, arena, .{
-        .argv = shell_argv.slice(),
+        .command = shell_command,
         .cwd = cwd,
         .environ = environ,
         .stdout = stdout_file,

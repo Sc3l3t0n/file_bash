@@ -647,7 +647,7 @@ test "cmd runs a program from a quoted path" {
     try t.expectEqual(0, result.code);
 }
 
-test "cmd runs every line of a multi-line command" {
+test "cmd refuses a multi-line command and leaves the previous named run intact" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
@@ -655,9 +655,18 @@ test "cmd runs every line of a multi-line command" {
     var sandbox = try Sandbox.init(arena_state.allocator());
     defer sandbox.deinit();
 
-    const result, const report = try sandbox.json(&.{ "--json", fixture ++ " --out one\n" ++ fixture ++ " --out two --exit 3" });
-    try t.expectEqualStrings("one\ntwo\n", try sandbox.read(report.stdout.path));
-    try t.expectEqual(3, result.code);
+    // A trailing line break does not add a second command.
+    _, const previous = try sandbox.json(&.{ "--json", "-n", "build", fixture ++ " --out \"first line\"\r\n" });
+    try t.expectEqualStrings("first line\n", try sandbox.read(previous.stdout.path));
+
+    const refused = try sandbox.fb(&.{ "-n", "build", fixture ++ " --out one\n" ++ fixture ++ " --out two" });
+    try t.expectEqual(1, refused.code);
+    try t.expectEqualStrings("", refused.stdout);
+    try t.expectEqualStrings(
+        "cmd.exe runs only the first line of a multi-line command; join the lines with && or set FILE_BASH_SHELL=pwsh\n",
+        refused.stderr,
+    );
+    try t.expectEqualStrings("first line\n", try sandbox.read(previous.stdout.path));
 }
 
 test "PowerShell runs every line of a multi-line command" {
@@ -714,20 +723,13 @@ test "shells planted in the working directory are not run" {
         try sandbox.tmp.dir.writeFile(io, .{ .sub_path = script, .data = "@echo planted\r\n" });
     }
 
-    var planted_runs: usize = 0;
     for ([_][]const u8{ "cmd", "powershell", "fish" }) |shell| {
         try sandbox.environ.put("FILE_BASH_SHELL", shell);
-        for ([_][]const u8{ ".", "checkout" }) |directory| {
-            for ([_][]const []const u8{ &.{ "--json", "echo safe" }, &.{ "--json", "-C", directory, "echo safe" } }) |args| {
-                _, const report = try sandbox.json(args);
-                const output = try sandbox.read(report.stdout.path);
-                if (std.mem.eql(u8, output, "safe\r\n")) continue;
-                planted_runs += 1;
-                std.debug.print("{s} in {s} ran a planted shell: '{s}'\n", .{ shell, args[1], output });
-            }
+        for ([_][]const []const u8{ &.{ "--json", "echo safe" }, &.{ "--json", "-C", "checkout", "echo safe" } }) |args| {
+            _, const report = try sandbox.json(args);
+            try t.expectEqualStrings("safe\r\n", try sandbox.read(report.stdout.path));
         }
     }
-    try t.expectEqual(0, planted_runs);
 }
 
 test "-C keeps the path of a mapped network drive" {
@@ -741,25 +743,41 @@ test "-C keeps the path of a mapped network drive" {
     const share = try sandbox.networkPath();
     const drive = "Q:";
     const mapped = try std.process.run(sandbox.arena, io, .{ .argv = &.{ "net", "use", drive, share } });
-    if (!mapped.term.success()) {
-        std.debug.print("net use {s} {s} failed: {s}\n", .{ drive, share, mapped.stderr });
-        return error.SkipZigTest;
-    }
+    // Administrative shares need an elevated user.
+    if (!mapped.term.success()) return error.SkipZigTest;
     defer if (std.process.run(sandbox.arena, io, .{ .argv = &.{ "net", "use", drive, "/delete", "/y" } })) |_| {} else |_| {};
 
     _, const report = try sandbox.json(&.{ "--json", "-C", drive ++ "\\", fixture ++ " --cwd" });
     try t.expectEqualStrings(drive ++ "\\\n", try sandbox.read(report.stdout.path));
 }
 
-test "-C runs cmd in a UNC directory" {
+test "cmd refuses a UNC working directory that PowerShell accepts" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
     var sandbox = try Sandbox.init(arena_state.allocator());
     defer sandbox.deinit();
+    const arena = sandbox.arena;
 
     const share = try sandbox.networkPath();
-    _, const report = try sandbox.json(&.{ "--json", "-C", share, fixture ++ " --cwd" });
-    try t.expectEqualStrings(try std.fmt.allocPrint(sandbox.arena, "{s}\n", .{share}), try sandbox.read(report.stdout.path));
+    const refused = try sandbox.fb(&.{ "-C", share, fixture });
+    try t.expectEqual(1, refused.code);
+    try t.expectEqualStrings("", refused.stdout);
+    const refusal = "cmd.exe cannot run in the UNC working directory '{s}'; map it to a drive letter or set FILE_BASH_SHELL=pwsh\n";
+    try t.expectEqualStrings(try std.fmt.allocPrint(arena, refusal, .{share}), refused.stderr);
+
+    // Administrative shares need an elevated user.
+    std.Io.Dir.cwd().access(io, share, .{}) catch return error.SkipZigTest;
+
+    // The nested fb inherits the UNC directory instead of getting it from -C.
+    try sandbox.environ.put("FILE_BASH_SHELL", "powershell");
+    const command = try std.fmt.allocPrint(
+        arena,
+        fixture ++ " --cwd\n$env:FILE_BASH_SHELL = 'cmd'\n& '{s}' '" ++ fixture ++ "'",
+        .{sandbox.fb_path},
+    );
+    _, const report = try sandbox.json(&.{ "--json", "-C", share, command });
+    try t.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}\n", .{share}), try sandbox.read(report.stdout.path));
+    try t.expectEqualStrings(try std.fmt.allocPrint(arena, refusal, .{"."}), try sandbox.read(report.stderr.path));
 }
