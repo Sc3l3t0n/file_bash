@@ -667,8 +667,8 @@ test "an invalid shell setting names the variable, the value, and the accepted s
     var sandbox = try Sandbox.init(arena_state.allocator());
     defer sandbox.deinit();
 
-    const accepted = "use sh, bash, zsh, fish, nu, " ++
-        (if (builtin.os.tag == .windows) "cmd, powershell, or pwsh" else "or pwsh") ++ "\n";
+    const accepted = "accepted values: sh bash zsh fish nu " ++
+        (if (builtin.os.tag == .windows) "cmd powershell pwsh" else "pwsh") ++ "\n";
     try sandbox.expectSetupError("FILE_BASH_SHELL", "ksh", &.{fixture}, "FILE_BASH_SHELL 'ksh' is not a supported shell; " ++ accepted);
     if (builtin.os.tag != .windows) for ([_][]const u8{ "cmd", "powershell" }) |shell| {
         try sandbox.expectSetupError("FILE_BASH_SHELL", shell, &.{fixture}, try std.fmt.allocPrint(
@@ -790,6 +790,13 @@ test "install and uninstall print help and name an unknown target" {
         try t.expectEqualStrings(
             try std.fmt.allocPrint(sandbox.arena, "unknown {s} target 'gemini'\n{s}", .{ command, help.stdout }),
             unknown.stderr,
+        );
+
+        const option = try sandbox.fb(&.{ command, "--bogus" });
+        try t.expectEqual(2, option.code);
+        try t.expectEqualStrings(
+            try std.fmt.allocPrint(sandbox.arena, "unknown {s} option '--bogus'\n{s}", .{ command, help.stdout }),
+            option.stderr,
         );
     }
 }

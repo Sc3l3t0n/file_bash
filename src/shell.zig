@@ -52,14 +52,18 @@ pub const Error = error{ UnknownShell, UnsupportedShell };
 
 /// Explains why `command` rejected the configured shell.
 pub fn writeError(err: Error, environ: *const std.process.Environ.Map, out: *std.Io.Writer) !void {
-    try out.print(environment_name ++ " '{s}' is {s}; use sh, bash, zsh, fish, nu, {s}\n", .{
+    try out.print(environment_name ++ " '{s}' is {s}; accepted values:", .{
         environ.get(environment_name).?,
         switch (err) {
             error.UnknownShell => "not a supported shell",
             error.UnsupportedShell => "available only on Windows",
         },
-        if (builtin.os.tag == .windows) "cmd, powershell, or pwsh" else "or pwsh",
     });
+    for (std.enums.values(Shell)) |shell| {
+        if (builtin.os.tag != .windows and (shell == .cmd or shell == .powershell)) continue;
+        try out.print(" {s}", .{@tagName(shell)});
+    }
+    try out.writeByte('\n');
 }
 
 test "configured shell command lines" {

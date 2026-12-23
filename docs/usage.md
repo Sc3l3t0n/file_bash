@@ -12,8 +12,8 @@ selects that command; otherwise it is passed to `run`. An explicit `run` treats
 the next argument as shell source, even if it matches a command name.
 
 Quote the entire command. A second command argument is an error. `--` ends the
-options, so a command that starts with a dash can follow it; `fb print` accepts
-`--` before the run ID as well. Standard input
+options of `run`, `last`, and `print`, so `fb` takes the next argument as the
+command or run ID even if it starts with a dash. Standard input
 is the null device (`/dev/null`, or `NUL` on Windows), so commands that read it
 get end-of-file immediately.
 

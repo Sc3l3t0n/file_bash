@@ -12,7 +12,7 @@ All notable changes to this project are documented here. The format follows
   to standard output without touching any file.
 - `fb install --help` and `fb uninstall --help` (also `-h`) print help and exit
   with 0.
-- `--` ends the options of `fb run` and `fb print`, so `fb -- '<command>'` works.
+- `--` ends the options of `fb run`, `fb last`, and `fb print`, so `fb -- '<command>'` works.
 
 ### Changed
 

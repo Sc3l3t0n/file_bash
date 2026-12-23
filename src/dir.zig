@@ -41,26 +41,26 @@ pub fn writeSetupError(
         } else {
             try out.writeAll("TMPDIR is not set and '" ++ default_temp_path ++ "' is not an existing directory; set TMPDIR to one\n");
         },
-        error.OutputDirectoryNotDirectory,
-        error.OutputDirectoryNotAccessible,
-        error.OutputDirectoryNotOwned,
-        error.OutputDirectoryNotPrivate,
-        => try out.print("output directory '{s}' {s}\n", .{
-            try std.fs.path.join(arena, &.{ try tempPath(environ), try outputName(arena) }),
-            switch (err) {
-                error.OutputDirectoryNotDirectory => "is a symbolic link or a file, not a directory; remove it",
-                error.OutputDirectoryNotAccessible => "cannot be opened: permission denied; remove it or restore your access",
-                error.OutputDirectoryNotOwned => "belongs to another user; remove it or use another temporary directory",
-                error.OutputDirectoryNotPrivate => "is accessible to other users; restrict it with chmod 700",
-                else => unreachable,
-            },
-        }),
+        error.OutputDirectoryNotDirectory => try writeOutputError("is a symbolic link or a file, not a directory; remove it", arena, environ, out),
+        error.OutputDirectoryNotAccessible => try writeOutputError("cannot be opened: permission denied; remove it or restore your access", arena, environ, out),
+        error.OutputDirectoryNotOwned => try writeOutputError("belongs to another user; remove it or use another temporary directory", arena, environ, out),
+        error.OutputDirectoryNotPrivate => try writeOutputError("is accessible to other users; restrict it with chmod 700", arena, environ, out),
         error.HomeDirectoryNotFound => try out.writeAll(home_key ++ " is not set; set it to your home directory\n"),
         error.HomeDirectoryMustBeAbsolute => try out.print(
             home_key ++ " '{s}' is not an absolute path; set it to your home directory\n",
             .{environ.get(home_key).?},
         ),
     }
+}
+
+fn writeOutputError(
+    problem: []const u8,
+    arena: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    out: *std.Io.Writer,
+) !void {
+    const path = try std.fs.path.join(arena, &.{ try tempPath(environ), try outputName(arena) });
+    try out.print("output directory '{s}' {s}\n", .{ path, problem });
 }
 
 const Variable = struct { key: []const u8, value: []const u8 };

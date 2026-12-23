@@ -103,7 +103,7 @@ pub fn execute(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !u8 {
-    if (args.len == 1 and
+    if (args.len > 0 and
         (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")))
     {
         try stdout.writeAll(usage);
@@ -119,7 +119,8 @@ pub fn execute(
     const target = Target.parse(args) orelse {
         // The first argument can also be valid and the rest wrong; the usage covers that.
         if (!print_requested and !Target.isName(args[0])) {
-            try stderr.print("unknown {s} target '{s}'\n", .{ @tagName(action), args[0] });
+            const kind = if (std.mem.startsWith(u8, args[0], "-")) "option" else "target";
+            try stderr.print("unknown {s} {s} '{s}'\n", .{ @tagName(action), kind, args[0] });
         }
         try stderr.writeAll(usage);
         return 2;
@@ -176,11 +177,11 @@ fn section(text: []const u8) !?Section {
 /// that file keeps the link; any other path is returned as it is.
 fn linkTarget(io: std.Io, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
     const cwd = std.Io.Dir.cwd();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    _ = cwd.readLink(io, path, &buffer) catch |err| switch (err) {
-        error.NotLink, error.FileNotFound, error.UnsupportedReparsePointType => return path,
+    const stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return path,
         else => return err,
     };
+    if (stat.kind != .sym_link) return path;
 
     return cwd.realPathFileAlloc(io, path, arena) catch |err| switch (err) {
         error.FileNotFound => error.DanglingInstructionLink,
