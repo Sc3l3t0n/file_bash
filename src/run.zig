@@ -24,7 +24,7 @@ const usage =
     \\                            (default limit per file: FILE_BASH_MAX_SIZE or 256M)
     \\  -d, --head <n>            print the first n lines of stdout and stderr afterwards
     \\  -l, --tail <n>            print the last n lines of stdout and stderr afterwards
-    \\                            (at most 32 KB per excerpt)
+    \\                            (each head and tail is capped at 32 KB)
     \\  -o:d, --out:head <n>      first n lines of stdout only
     \\  -o:l, --out:tail <n>      last n lines of stdout only
     \\  -e:d, --err:head <n>      first n lines of stderr only

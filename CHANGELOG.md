@@ -22,8 +22,8 @@ All notable changes to this project are documented here. The format follows
 - `fb last` and `fb print` no longer show output of a running command that was
   written after the reported size, and `--head` no longer keeps reading while
   the command writes without newlines.
-- `--tail` no longer fails or shows wrong output when a running command
-  truncates its output file while `fb` reads it.
+- `--tail` handles a running command truncating its output file while `fb`
+  searches it for the last lines, which was undefined behavior before.
 
 ## [0.2.1] - 2026-12-13
 

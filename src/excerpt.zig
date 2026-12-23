@@ -64,7 +64,8 @@ pub fn head(io: std.Io, file: std.Io.File, size: u64, count: u32, buffer: *[max_
     }
 
     const read = try file.readPositionalAll(io, buffer[0..@intCast(@min(end, max_size))], 0);
-    if (end <= max_size) return .{ .bytes = buffer[0..read], .omitted = 0 };
+    // A short read means a running command truncated the file and nothing follows.
+    if (end <= max_size or read < max_size) return .{ .bytes = buffer[0..read], .omitted = 0 };
 
     const bytes = withoutPartialLastCharacter(buffer[0..read]);
     return .{ .bytes = bytes, .omitted = end - bytes.len };

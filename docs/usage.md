@@ -81,9 +81,10 @@ fb print --json 0123456789abcdef0123456789abcdef
 checked while the command continues. The header reads `[fb running]` with
 the time since the run started, sizes and excerpts cover the output written so
 far (excerpts end at the reported size), JSON reports `exit_code` as `null`, and
-`fb` returns 0 after a note on stderr. A run whose `fb` process was killed keeps its lock and reports as
-running indefinitely. A run that stopped without a status and without a lock,
-because `fb` failed before the command finished, reports an error and returns 1.
+`fb` returns 0 after a note on stderr. A run whose `fb` process was killed keeps
+its lock and reports as running indefinitely. A run that stopped without a
+status and without a lock, because `fb` failed before the command finished,
+reports an error and returns 1.
 
 Each run writes only its ID to `file_bash/last` after successfully starting the
 shell. A failed start leaves the previous run ID unchanged. The run directory
@@ -134,9 +135,9 @@ cannot be combined with `--async`. `command` holds the shell source exactly as
 passed to `fb run`, or `null` for runs saved by an older `fb`. Both streams contain `path` and `size` in
 bytes, plus `head` and/or `tail` when requested. An excerpt cut at 32 KB is
 followed by `"head_truncated": true` or `"tail_truncated": true`; the field is
-absent otherwise. The result includes `exit_code`,
-`timed_out`, `oversized` (`"stdout"`, `"stderr"`, or `null`), and `duration_ns`,
-the command's run time in nanoseconds; `fb` still returns the command's exit
+absent otherwise. The cap counts bytes of the output file, before JSON escaping.
+The result includes `exit_code`, `timed_out`, `oversized` (`"stdout"`,
+`"stderr"`, or `null`), and `duration_ns`, the command's run time in nanoseconds; `fb` still returns the command's exit
 code. For a run that has not finished, `exit_code` is `null` and `duration_ns`
 is the time since it started. Diagnostics go to stderr.
 
