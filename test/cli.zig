@@ -142,6 +142,19 @@ const Sandbox = struct {
         return .{ result, report };
     }
 
+    /// Waits until the named run has written `expected` to its stdout file.
+    fn waitForOutput(sandbox: *Sandbox, name: []const u8, expected: []const u8) !void {
+        for (0..200) |_| {
+            const result = try sandbox.fb(&.{ "print", "--json", "--head", "1", name });
+            if (result.stdout.len > 0) {
+                const report = try std.json.parseFromSliceLeaky(Report, sandbox.arena, result.stdout, .{});
+                if (std.mem.eql(u8, report.stdout.head.?, expected)) return;
+            }
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return error.RunDidNotStart;
+    }
+
     fn read(sandbox: *Sandbox, path: []const u8) ![]const u8 {
         return std.Io.Dir.cwd().readFileAlloc(io, path, sandbox.arena, .unlimited);
     }
@@ -504,6 +517,76 @@ test "last and print report saved runs until clean removes them" {
     try t.expectEqualStrings("fb outputs already cleaned up\n", already.stdout);
 }
 
+const kept_one = "kept 1 unfinished runs; pass --force only once you are sure they are stale (fb was killed or the process is gone)\n";
+
+test "clean keeps a run that is still active" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    _, const finished = try sandbox.json(&.{ "--json", "-n", "finished", fixture ++ " --out done" });
+
+    const command = fixture ++ " --out started --sleep 3 --exit 4";
+    var child = try sandbox.spawn(&.{ "--json", "-n", "active", command });
+    defer child.kill(io);
+    try sandbox.waitForOutput("active", "started\n");
+
+    const cleaned = try sandbox.fb(&.{"clean"});
+    try t.expectEqual(0, cleaned.code);
+    try t.expectEqualStrings("cleaned up 1 fb outputs\n" ++ kept_one, cleaned.stdout);
+
+    // The kept run started last, so last still selects it.
+    const last, const last_report = try sandbox.json(&.{ "last", "--json" });
+    try t.expectEqual(0, last.code);
+    try t.expectEqualStrings(command, last_report.command.?);
+
+    const result = try sandbox.finish(&child);
+    try t.expectEqualStrings("", result.stderr);
+    try t.expectEqual(4, result.code);
+    const report = try std.json.parseFromSliceLeaky(Report, sandbox.arena, result.stdout, .{});
+    try t.expectEqualStrings("started\n", try sandbox.read(report.stdout.path));
+    try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, finished.stdout.path, .{}));
+}
+
+test "clean removes finished runs despite a leftover lock and unfinished ones only with --force" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+    const cwd = std.Io.Dir.cwd();
+
+    _, const stale = try sandbox.json(&.{ "--json", "-n", "stale", fixture });
+    _, const finished = try sandbox.json(&.{ "--json", "-n", "finished", fixture });
+    for ([_]Report{ stale, finished }) |report| {
+        const lock_path = try std.fs.path.join(sandbox.arena, &.{ report.directory(), "lock" });
+        try cwd.writeFile(io, .{ .sub_path = lock_path, .data = "0\n" });
+    }
+    // An fb killed while its command ran leaves an empty status behind.
+    const status_path = try std.fs.path.join(sandbox.arena, &.{ stale.directory(), "status" });
+    try cwd.writeFile(io, .{ .sub_path = status_path, .data = "" });
+
+    // The last pointer names the removed run, so it goes as well.
+    const cleaned = try sandbox.fb(&.{"clean"});
+    try t.expectEqual(0, cleaned.code);
+    try t.expectEqualStrings("cleaned up 2 fb outputs\n" ++ kept_one, cleaned.stdout);
+    try t.expectError(error.FileNotFound, cwd.access(io, finished.directory(), .{}));
+    try cwd.access(io, stale.stdout.path, .{});
+    const missing_last = try sandbox.fb(&.{"last"});
+    try t.expectEqualStrings("no saved last run\n", missing_last.stderr);
+
+    const repeated = try sandbox.fb(&.{"clean"});
+    try t.expectEqualStrings(kept_one, repeated.stdout);
+
+    const forced = try sandbox.fb(&.{ "clean", "--force" });
+    try t.expectEqual(0, forced.code);
+    try t.expectEqualStrings("cleaned up 1 fb outputs\n", forced.stdout);
+    try t.expectError(error.FileNotFound, cwd.access(io, stale.directory(), .{}));
+
+    const already = try sandbox.fb(&.{ "clean", "--force" });
+    try t.expectEqualStrings("fb outputs already cleaned up\n", already.stdout);
+}
+
 test "the command reads end-of-file from standard input" {
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
@@ -593,6 +676,14 @@ test "invalid arguments report the problem and exit with 2" {
     const unnamed = try sandbox.fb(&.{ "--overwrite", fixture });
     try t.expectEqual(2, unnamed.code);
     try t.expectEqualStrings("--overwrite requires --name; unnamed runs never reuse a directory\n", unnamed.stderr);
+
+    const clean_help = try sandbox.fb(&.{ "clean", "--help" });
+    const clean_unknown = try sandbox.fb(&.{ "clean", "--force", "build" });
+    try t.expectEqual(2, clean_unknown.code);
+    try t.expectEqualStrings(
+        try std.mem.concat(sandbox.arena, u8, &.{ "Unexpected argument 'build'\n", clean_help.stdout }),
+        clean_unknown.stderr,
+    );
 
     const invalid_name = try sandbox.fb(&.{ "-n", "../escape", fixture });
     try t.expectEqual(2, invalid_name.code);

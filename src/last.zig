@@ -26,6 +26,9 @@ const usage =
 ;
 
 pub fn remember(io: std.Io, parent: std.Io.Dir, id: []const u8) !void {
+    const setup_lock = try dir.lockSetup(io, parent, .shared);
+    defer setup_lock.close(io);
+
     var atomic_file = try parent.createFileAtomic(io, dir.last_filename, .{ .replace = true });
     defer atomic_file.deinit(io);
     try atomic_file.file.writeStreamingAll(io, id);

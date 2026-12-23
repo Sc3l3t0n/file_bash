@@ -95,11 +95,18 @@ reports from these files and return the command's exit code. Overlapping runs se
 no run is saved or its completion status is unavailable, `last` reports an
 error and returns 1.
 
-Run `fb clean` to remove all children of the temporary `file_bash` directory,
-including every run's output, completion status, and the `last` file, while
-keeping the directory itself. It succeeds if `file_bash` is already absent.
-Stop running commands before cleaning their output. Use `fb clean --help` (or
-`-h`) for help.
+Run `fb clean` to remove saved runs, including their output and completion
+status, while keeping the output directory itself. A run that holds a `lock` and
+has not saved its completion status is kept, and `fb clean` reports how many it
+kept. A finished run is removed even if its lock was left behind. The `last`
+file stays while the run it names is kept. Runs that start during a clean wait
+for it briefly and are not removed. Cleaning succeeds if there is nothing to
+remove.
+
+A run whose `fb` process was killed keeps its lock, so it is kept too. Use
+`fb clean --force` to remove unfinished runs as well, only after confirming that
+their locks are stale: it also deletes the output of commands that are still
+running. Use `fb clean --help` (or `-h`) for help.
 
 ## Output excerpts
 
