@@ -21,7 +21,9 @@ fb run 'echo hello'
 ```
 
 The runner prints the absolute paths to separate `stdout` and `stderr` files in
-a unique directory under `file_bash/` in the temporary directory. Once the
+a unique directory under the output directory: `file_bash-<uid>` in the
+temporary directory on Linux and macOS, where `<uid>` is the effective user ID,
+and `%TMP%\file_bash` on Windows. Once the
 command finishes, it prints a summary header with the exit code and duration,
 the command, each stream's size and file path, and any requested excerpts. A
 single-line command follows `command:`; a multi-line command is enclosed
@@ -37,7 +39,7 @@ requested excerpts are printed after the command finishes.
 ## Named and recent runs
 
 Use `--name <name>` (or `-n`, also `--name=<name>`) to choose a stable run
-directory such as `/tmp/file_bash/build/`:
+directory such as `/tmp/file_bash-1000/build/`:
 
 ```sh
 fb run --name build 'zig build'
@@ -85,7 +87,7 @@ stderr. A run whose `fb` process was killed keeps its lock and reports as
 running indefinitely. A run that stopped without a status and without a lock,
 because `fb` failed before the command finished, reports an error and returns 1.
 
-Each run writes only its ID to `file_bash/last` after successfully starting the
+Each run writes only its ID to `last` in the output directory after starting the
 shell. A failed start leaves the previous run ID unchanged. The run directory
 retains stdout, stderr, a `command` file holding the shell source, and an
 eleven-byte `status` file containing the exit
@@ -95,9 +97,9 @@ reports from these files and return the command's exit code. Overlapping runs se
 no run is saved or its completion status is unavailable, `last` reports an
 error and returns 1.
 
-Run `fb clean` to remove all children of the temporary `file_bash` directory,
+Run `fb clean` to remove all children of the output directory,
 including every run's output, completion status, and the `last` file, while
-keeping the directory itself. It succeeds if `file_bash` is already absent.
+keeping the directory itself. It succeeds if the directory is already absent.
 Stop running commands before cleaning their output. Use `fb clean --help` (or
 `-h`) for help.
 
@@ -153,11 +155,12 @@ fb run -t=2m 'zig build test'
 ```
 
 The duration is a positive count with an `ms`, `s`, `m`, or `h` suffix; a bare
-count means seconds. A timed command is killed with `SIGKILL` once the duration
+count means seconds. A timed command is killed once the duration
 elapses, reports the timeout on stderr, and exits with 124, matching
 `timeout(1)`. Output written before the kill stays in the files. On Linux and
-macOS, the command leads its own process group and the whole group is killed.
-On Windows, only the shell process is terminated. Without `--timeout` and with
+macOS, the command leads its own process group and the whole group is killed
+with `SIGKILL`. On Windows, the command runs in a job object and the whole job
+is terminated. Without `--timeout` and with
 `--unlimited`, the command runs unbounded and keeps receiving the terminal's
 signals.
 

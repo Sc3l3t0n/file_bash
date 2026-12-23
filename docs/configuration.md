@@ -37,7 +37,7 @@ The selected shell must be available on `PATH`.
 ## Output size limit
 
 `run` measures the `stdout` and `stderr` files every 20 ms while the command
-runs. If either file exceeds the limit, the command is killed with `SIGKILL`,
+runs. If either file exceeds the limit, the command is killed,
 the run reports which stream grew too large, and `fb` exits with 153, matching
 a shell's report of `SIGXFSZ`. This stops a looping command from filling the
 disk before a timeout fires. Output written before the kill stays in the files.
@@ -51,7 +51,8 @@ FILE_BASH_MAX_SIZE=4096 fb 'make'
 
 The value is a positive integer with an optional `K`, `M`, or `G` suffix
 (powers of 1024); a bare integer means bytes. An unset or empty value uses the
-default; any other invalid value is an error and the command does not run.
+default; any other invalid value is an error and the command does not run,
+unless `--unlimited` is given.
 
 Pass `--unlimited` (short form `-u`) to disable the limit for one run, for
 example when a command is expected to produce huge output and must not be
