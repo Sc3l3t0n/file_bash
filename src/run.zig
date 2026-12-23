@@ -101,7 +101,8 @@ pub fn execute(
     const parent_dir = outputs.parent;
     defer parent_dir.close(io);
 
-    // Clean must not see the directory before it holds a lock.
+    // Clean must not see the directory before it holds a lock, nor the lock next
+    // to the previous run's status, which would look like a finished run.
     const setup_lock = try dir.lockSetup(io, parent_dir, .shared);
     defer setup_lock.close(io);
 
@@ -133,9 +134,9 @@ pub fn execute(
         }
     } else try Lock.write(io, output_dir);
     defer Lock.remove(io, output_dir) catch {};
-    setup_lock.unlock(io);
 
     try Output.Status.clear(io, output_dir);
+    setup_lock.unlock(io);
     try output_dir.writeFile(io, .{ .sub_path = Output.command_filename, .data = parsed.source });
     const stdout_file = try output_dir.createFile(io, "stdout", .{});
     defer stdout_file.close(io);

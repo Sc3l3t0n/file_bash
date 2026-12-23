@@ -145,12 +145,12 @@ test "clean waits for a starting run to lock its directory" {
     var cleaning = cleaning: {
         // Released on every path, so a failure cannot leave clean waiting.
         defer setup_lock.close(io);
-        var cleaning = try io.concurrent(execute, .{ io, arena, &.{}, &environ, &out.writer, &err.writer });
-        errdefer _ = cleaning.cancel(io) catch {};
+        var clean_future = try io.concurrent(execute, .{ io, arena, &.{}, &environ, &out.writer, &err.writer });
+        errdefer _ = clean_future.cancel(io) catch {};
         // Gives a clean that does not wait the time to delete the directory.
         try io.sleep(.fromMilliseconds(100), .awake);
         try lock.Lock.write(io, starting);
-        break :cleaning cleaning;
+        break :cleaning clean_future;
     };
     try t.expectEqual(0, try cleaning.await(io));
 

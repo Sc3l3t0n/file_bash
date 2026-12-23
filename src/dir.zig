@@ -120,9 +120,9 @@ pub fn openOutputs(
 pub const setup_lock_filename = ".setup-lock";
 
 /// Coordinates `fb clean` with starting runs; closing the file releases the lock.
-/// A run holds it shared while it creates and locks its directory and while it
-/// saves the last pointer. Clean holds it exclusively, so it never sees a run
-/// directory whose lock is still missing.
+/// A run holds it shared while it creates its directory, locks it, and clears any
+/// previous status, and again while it saves the last pointer. Clean holds it
+/// exclusively, so it never mistakes a starting run for a finished one.
 pub fn lockSetup(io: std.Io, parent: std.Io.Dir, mode: std.Io.File.Lock) !std.Io.File {
     const options: std.Io.Dir.CreateFileOptions = .{ .truncate = false, .lock = mode };
     return parent.createFile(io, setup_lock_filename, options) catch |err| switch (err) {

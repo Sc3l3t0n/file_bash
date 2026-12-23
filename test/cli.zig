@@ -596,8 +596,11 @@ test "runs that start while clean is running keep their output" {
     var children: [8]std.process.Child = undefined;
     var spawned: usize = 0;
     defer for (children[0..spawned]) |*child| child.kill(io);
-    for (&children) |*child| {
-        child.* = try sandbox.spawn(&.{ "--json", fixture ++ " --out started --sleep 3 --exit 4" });
+    for (&children, 0..) |*child, index| {
+        // Every other run reuses the directory of a finished one.
+        const name = try std.fmt.allocPrint(sandbox.arena, "run{d}", .{index});
+        if (index % 2 == 0) try t.expectEqual(0, (try sandbox.fb(&.{ "-n", name, fixture })).code);
+        child.* = try sandbox.spawn(&.{ "--json", "-n", name, fixture ++ " --out started --sleep 3 --exit 4" });
         spawned += 1;
         try t.expectEqual(0, (try sandbox.fb(&.{"clean"})).code);
     }
