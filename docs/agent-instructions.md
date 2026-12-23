@@ -34,4 +34,11 @@ original bytes.
 `fb install --print` writes that section, markers included, to standard output
 instead of a file, for adding it to an instruction file by hand.
 Repeated installs and uninstalls are safe. Malformed or duplicate markers
-produce an error without modifying the file.
+produce an error that names the file, without modifying it.
+
+If the instruction file is a symbolic link, including a chain of links, install
+and uninstall update the file it finally points to and keep the links and that
+file's permissions. A link to a missing file is an error and is left unchanged.
+
+Run `fb install --help` or `fb uninstall --help` (also `-h`) for help. An unknown
+target is an argument error and exits with 2.

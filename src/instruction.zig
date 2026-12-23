@@ -2,7 +2,27 @@ const std = @import("std");
 const builtin = @import("builtin");
 const dir = @import("dir.zig");
 
-pub const Named = enum {
+const usage =
+    \\Usage: fb install|init|uninstall [agents|claude|codex|antigravity|custom <path>]
+    \\       fb install|init --print
+    \\
+    \\Install fb instructions into a global agent file, or remove them again.
+    \\The target defaults to agents.
+    \\
+    \\Targets:
+    \\  agents         ~/.agents/AGENTS.md
+    \\  claude         ~/.claude/CLAUDE.md
+    \\  codex          ~/.codex/AGENTS.md
+    \\  antigravity    ~/.gemini/GEMINI.md
+    \\  custom <path>  the given file
+    \\
+    \\Options:
+    \\  --print     write the instructions to stdout instead of a file (install only)
+    \\  -h, --help  show this help
+    \\
+;
+
+const Named = enum {
     agents,
     claude,
     codex,
@@ -20,12 +40,12 @@ pub const Named = enum {
     }
 };
 
-pub const Target = union(enum) {
+const Target = union(enum) {
     named: Named,
     /// Borrowed path to the instruction file, resolved relative to the working directory.
     custom: []const u8,
 
-    pub fn parse(args: []const [:0]const u8) ?Target {
+    fn parse(args: []const [:0]const u8) ?Target {
         return switch (args.len) {
             0 => .{ .named = .agents },
             1 => .{ .named = std.meta.stringToEnum(Named, args[0]) orelse return null },
@@ -35,7 +55,7 @@ pub const Target = union(enum) {
     }
 
     /// Returns the instruction file path; borrows the custom path and allocates named ones.
-    pub fn path(target: Target, arena: std.mem.Allocator, environ: *const std.process.Environ.Map) ![]const u8 {
+    fn path(target: Target, arena: std.mem.Allocator, environ: *const std.process.Environ.Map) ![]const u8 {
         return switch (target) {
             .named => |named| std.fs.path.join(arena, &.{ try dir.homePath(environ), named.relative() }),
             .custom => |custom| custom,
@@ -43,7 +63,9 @@ pub const Target = union(enum) {
     }
 };
 
-pub const Result = enum { added, updated, removed, unchanged };
+pub const Action = enum { install, uninstall };
+
+const Result = enum { added, updated, removed, unchanged };
 
 const start = "<!-- fb:begin -->";
 const end = "<!-- fb:end -->";
@@ -65,7 +87,67 @@ const content =
 const block = start ++ "\n" ++ content ++ "\n" ++ end;
 
 /// The fb section with its markers and final newline, as install writes it into a new file.
-pub const section_with_markers = block ++ "\n";
+const section_with_markers = block ++ "\n";
+
+pub fn execute(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    action: Action,
+    args: []const [:0]const u8,
+    environ: *const std.process.Environ.Map,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !u8 {
+    if (args.len > 0 and
+        (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")))
+    {
+        try stdout.writeAll(usage);
+        return 0;
+    }
+
+    const print_requested = action == .install and args.len > 0 and std.mem.eql(u8, args[0], "--print");
+    if (print_requested and args.len == 1) {
+        try stdout.writeAll(section_with_markers);
+        return 0;
+    }
+
+    const target = Target.parse(args) orelse {
+        // The first argument can also be valid and the rest wrong; the usage covers that.
+        if (!print_requested and std.meta.stringToEnum(Named, args[0]) == null and !std.mem.eql(u8, args[0], "custom")) {
+            const kind = if (std.mem.startsWith(u8, args[0], "-")) "option" else "target";
+            try stderr.print("unknown {s} {s} '{s}'\n", .{ @tagName(action), kind, args[0] });
+        }
+        try stderr.writeAll(usage);
+        return 2;
+    };
+
+    const path = try target.path(arena, environ);
+    const result = update(io, arena, path, action == .install) catch |err| {
+        switch (err) {
+            error.InvalidInstructionMarkers => try stderr.print(
+                "instruction file '{s}' has broken fb markers; keep one '" ++ start ++ "' followed by one '" ++ end ++
+                    "', or remove all of them, then try again\n",
+                .{path},
+            ),
+            error.DanglingInstructionLink => try stderr.print(
+                "instruction file '{s}' is a symbolic link to a missing file; create the file it points to or remove the link\n",
+                .{path},
+            ),
+            else => try stderr.print("cannot {s} fb instructions in '{s}': {s}\n", .{ @tagName(action), path, @errorName(err) }),
+        }
+        return 1;
+    };
+
+    const message = switch (result) {
+        .added => "Added fb instructions to",
+        .updated => "Updated fb instructions in",
+        .removed => "Removed fb instructions from",
+        .unchanged => "No changes to fb instructions in",
+    };
+    try stdout.print("{s} {s}\n", .{ message, path });
+
+    return 0;
+}
 
 const Section = struct { start: usize, end: usize };
 
@@ -86,13 +168,30 @@ fn section(text: []const u8) !?Section {
     return .{ .start = begin, .end = finish + end.len };
 }
 
-pub fn update(
+/// Returns the file a symbolic link at `path` finally points to, so replacing
+/// that file keeps the link; any other path is returned as it is.
+fn linkTarget(io: std.Io, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const cwd = std.Io.Dir.cwd();
+    const stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return path,
+        else => return err,
+    };
+    if (stat.kind != .sym_link) return path;
+
+    return cwd.realPathFileAlloc(io, path, arena) catch |err| switch (err) {
+        error.FileNotFound => error.DanglingInstructionLink,
+        else => err,
+    };
+}
+
+fn update(
     io: std.Io,
     arena: std.mem.Allocator,
-    path: []const u8,
+    instruction_path: []const u8,
     install: bool,
 ) !Result {
     const cwd = std.Io.Dir.cwd();
+    const path = try linkTarget(io, arena, instruction_path);
     const text = cwd.readFileAlloc(io, path, arena, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => if (install) "" else return .unchanged,
         else => return err,

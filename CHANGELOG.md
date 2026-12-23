@@ -10,6 +10,25 @@ All notable changes to this project are documented here. The format follows
 
 - `fb install --print` writes the `fb` instruction section, markers included,
   to standard output without touching any file.
+- `fb install --help` and `fb uninstall --help` (also `-h`) print help and exit
+  with 0.
+- `--` ends the options of `fb run`, `fb last`, and `fb print`, so `fb -- '<command>'` works.
+
+### Changed
+
+- Setup errors name the variable or path to fix instead of printing
+  `command failed` with an internal error name. This covers `FILE_BASH_SHELL`,
+  the temporary directory, an output directory that is not private, the home
+  directory, and broken `fb` markers. Other unexpected errors no longer say that
+  the command failed.
+- `fb install` and `fb uninstall` name an unknown target and print their own
+  usage instead of the general one for invalid arguments.
+
+### Fixed
+
+- `fb install` and `fb uninstall` keep a symbolic link to an instruction file and
+  update the file it points to, instead of replacing the link with a regular
+  file. A dangling link is an error and stays unchanged.
 
 ## [0.2.1] - 2026-12-13
 

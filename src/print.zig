@@ -21,6 +21,7 @@ const usage =
     \\  -e:d, --err:head <n>      first n lines of stderr only
     \\  -e:l, --err:tail <n>      last n lines of stderr only
     \\  -h, --help                show this help
+    \\  --                        end the options
     \\
 ;
 

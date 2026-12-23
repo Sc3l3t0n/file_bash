@@ -28,7 +28,8 @@ Supported values are `sh`, `bash`, `zsh`, `fish`, `nu`, `cmd`, `powershell`, and
 FILE_BASH_SHELL=fish fb 'echo hello'
 ```
 
-An unset or empty value uses the platform default. An unknown value is an error.
+An unset or empty value uses the platform default. An unknown value is an error
+that lists the accepted shells.
 `cmd` and `powershell` are available only on Windows; `pwsh` is cross-platform.
 An unknown value, or a Windows-only shell on another platform, fails before the
 command runs and leaves a named run's saved output and `fb last` unchanged.
@@ -64,7 +65,12 @@ without `--timeout` keeps the command in `fb`'s process group.
 Linux and macOS use `TMPDIR`, falling back to `/tmp`. Windows checks `TMP`, then
 `TEMP`, and reports an error if neither is set. Empty values are skipped;
 relative paths are rejected, and the selected temporary directory must already
-exist. `run` and `clean` use the same lookup.
+exist. The error names the variable and its path. `run`, `last`, `print`, and
+`clean` use the same lookup.
+
+On Linux and macOS, the output directory inside it must belong to you, must not
+be a symbolic link, and must not be accessible to group or others. Otherwise `fb`
+fails with an error that names the directory and the problem.
 
 ## Child environment
 

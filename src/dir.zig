@@ -5,24 +5,83 @@ pub const last_filename = "last";
 
 const output_dirname = "file_bash";
 
-/// Returns a borrowed absolute path; does not allocate or create the directory.
-/// The environment map must remain alive while the returned path is in use.
-pub fn tempPath(environ: *const std.process.Environ.Map) ![]const u8 {
-    const keys: []const []const u8 = switch (builtin.os.tag) {
-        .linux, .macos => &.{"TMPDIR"},
-        .windows => &.{ "TMP", "TEMP" },
-        else => return error.UnsupportedOperatingSystem,
-    };
+/// Used on Linux and macOS when `TMPDIR` is unset or empty.
+const default_temp_path = "/tmp";
 
-    for (keys) |key| {
-        const path = environ.get(key) orelse continue;
-        if (path.len == 0) continue;
-        if (!std.fs.path.isAbsolute(path)) return error.TemporaryDirectoryMustBeAbsolute;
+const home_key = if (builtin.os.tag == .windows) "USERPROFILE" else "HOME";
 
-        return path;
+/// Explains a problem with the environment or the output directory that the
+/// user has to fix, naming the variable or path. Returns false, writing
+/// nothing, for any other error.
+pub fn writeSetupError(
+    err: anyerror,
+    arena: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    out: *std.Io.Writer,
+) !bool {
+    switch (err) {
+        error.TemporaryDirectoryMustBeAbsolute => {
+            const variable = tempVariable(environ).?;
+            try out.print("{s} '{s}' is not an absolute path; set it to an existing directory\n", .{ variable.key, variable.value });
+        },
+        error.TemporaryDirectoryNotFound => if (tempVariable(environ)) |variable| {
+            try out.print("{s} '{s}' is not an existing directory; create it or set another one\n", .{ variable.key, variable.value });
+        } else if (builtin.os.tag == .windows) {
+            try out.writeAll("TMP and TEMP are not set; set one to an existing directory\n");
+        } else {
+            try out.writeAll("TMPDIR is not set and '" ++ default_temp_path ++ "' is not an existing directory; set TMPDIR to one\n");
+        },
+        error.OutputDirectoryNotDirectory => try writeOutputError("is a symbolic link or a file, not a directory; remove it", arena, environ, out),
+        error.OutputDirectoryNotAccessible => try writeOutputError("cannot be opened: permission denied; remove it or restore your access", arena, environ, out),
+        error.OutputDirectoryNotOwned => try writeOutputError("belongs to another user; remove it or use another temporary directory", arena, environ, out),
+        error.OutputDirectoryNotPrivate => try writeOutputError("is accessible to other users; restrict it with chmod 700", arena, environ, out),
+        error.HomeDirectoryNotFound => try out.writeAll(home_key ++ " is not set; set it to your home directory\n"),
+        error.HomeDirectoryMustBeAbsolute => try out.print(
+            home_key ++ " '{s}' is not an absolute path; set it to your home directory\n",
+            .{environ.get(home_key).?},
+        ),
+        else => return false,
     }
 
-    return if (builtin.os.tag == .windows) error.TemporaryDirectoryNotFound else "/tmp";
+    return true;
+}
+
+fn writeOutputError(
+    problem: []const u8,
+    arena: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    out: *std.Io.Writer,
+) !void {
+    const path = try std.fs.path.join(arena, &.{ try tempPath(environ), try outputName(arena) });
+    try out.print("output directory '{s}' {s}\n", .{ path, problem });
+}
+
+const Variable = struct { key: []const u8, value: []const u8 };
+
+/// The first non-empty variable that selects the temporary directory.
+fn tempVariable(environ: *const std.process.Environ.Map) ?Variable {
+    const keys: []const []const u8 = if (builtin.os.tag == .windows) &.{ "TMP", "TEMP" } else &.{"TMPDIR"};
+    for (keys) |key| {
+        const value = environ.get(key) orelse continue;
+        if (value.len > 0) return .{ .key = key, .value = value };
+    }
+
+    return null;
+}
+
+/// Returns a borrowed absolute path; does not allocate or create the directory.
+/// The environment map must remain alive while the returned path is in use.
+fn tempPath(environ: *const std.process.Environ.Map) ![]const u8 {
+    switch (builtin.os.tag) {
+        .linux, .macos, .windows => {},
+        else => return error.UnsupportedOperatingSystem,
+    }
+
+    const variable = tempVariable(environ) orelse
+        return if (builtin.os.tag == .windows) error.TemporaryDirectoryNotFound else default_temp_path;
+    if (!std.fs.path.isAbsolute(variable.value)) return error.TemporaryDirectoryMustBeAbsolute;
+
+    return variable.value;
 }
 
 test "Unix temporary directory override, empty value, fallback, and relative path" {
@@ -92,13 +151,13 @@ pub fn openOutputs(
     access: Access,
 ) !?Outputs {
     const temp_path = try tempPath(environ);
-    var temp = try std.Io.Dir.openDirAbsolute(io, temp_path, .{});
+    var temp = std.Io.Dir.openDirAbsolute(io, temp_path, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return error.TemporaryDirectoryNotFound,
+        else => return err,
+    };
     defer temp.close(io);
 
-    const name = switch (builtin.os.tag) {
-        .windows => output_dirname,
-        else => try std.fmt.allocPrint(arena, output_dirname ++ "-{d}", .{std.posix.system.geteuid()}),
-    };
+    const name = try outputName(arena);
     if (access == .create) temp.createDir(io, name, private_permissions) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
@@ -107,13 +166,22 @@ pub fn openOutputs(
     // A symlink, a file, or a directory fb cannot open was not created by fb.
     var parent = temp.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return if (access == .open) null else err,
-        error.SymLinkLoop, error.NotDir, error.AccessDenied, error.PermissionDenied => return error.OutputDirectoryNotPrivate,
+        error.SymLinkLoop, error.NotDir => return error.OutputDirectoryNotDirectory,
+        error.AccessDenied, error.PermissionDenied => return error.OutputDirectoryNotAccessible,
         else => return err,
     };
     errdefer parent.close(io);
     try checkPrivate(parent);
 
     return .{ .path = try std.fs.path.join(arena, &.{ temp_path, name }), .parent = parent };
+}
+
+/// Name of this user's output directory within the temporary directory.
+fn outputName(arena: std.mem.Allocator) ![]const u8 {
+    return switch (builtin.os.tag) {
+        .windows => output_dirname,
+        else => std.fmt.allocPrint(arena, output_dirname ++ "-{d}", .{std.posix.system.geteuid()}),
+    };
 }
 
 /// Rejects a directory that another user owns or can access, such as one created
@@ -140,7 +208,8 @@ fn checkPrivate(directory: std.Io.Dir) !void {
         else => return error.UnsupportedOperatingSystem,
     };
 
-    if (uid != std.posix.system.geteuid() or mode & 0o077 != 0) return error.OutputDirectoryNotPrivate;
+    if (uid != std.posix.system.geteuid()) return error.OutputDirectoryNotOwned;
+    if (mode & 0o077 != 0) return error.OutputDirectoryNotPrivate;
 }
 
 test "output directory is per user and must stay private" {
@@ -170,21 +239,20 @@ test "output directory is per user and must stay private" {
     try tmp.dir.setFilePermissions(io, name, .fromMode(0o755), .{});
     try t.expectError(error.OutputDirectoryNotPrivate, openOutputs(io, arena, &environ, .create));
     try tmp.dir.setFilePermissions(io, name, .fromMode(0o070), .{});
-    try t.expectError(error.OutputDirectoryNotPrivate, openOutputs(io, arena, &environ, .open));
+    try t.expectError(error.OutputDirectoryNotAccessible, openOutputs(io, arena, &environ, .open));
 
     try tmp.dir.deleteDir(io, name);
     try tmp.dir.symLink(io, ".", name, .{ .is_directory = true });
-    try t.expectError(error.OutputDirectoryNotPrivate, openOutputs(io, arena, &environ, .open));
+    try t.expectError(error.OutputDirectoryNotDirectory, openOutputs(io, arena, &environ, .open));
 
     try tmp.dir.deleteFile(io, name);
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
-    try t.expectError(error.OutputDirectoryNotPrivate, openOutputs(io, arena, &environ, .create));
+    try t.expectError(error.OutputDirectoryNotDirectory, openOutputs(io, arena, &environ, .create));
 }
 
 /// Returns a borrowed absolute home path without allocating.
 pub fn homePath(environ: *const std.process.Environ.Map) ![]const u8 {
-    const key = if (builtin.os.tag == .windows) "USERPROFILE" else "HOME";
-    const path = environ.get(key) orelse return error.HomeDirectoryNotFound;
+    const path = environ.get(home_key) orelse return error.HomeDirectoryNotFound;
 
     if (path.len == 0) return error.HomeDirectoryNotFound;
     if (!std.fs.path.isAbsolute(path)) return error.HomeDirectoryMustBeAbsolute;
