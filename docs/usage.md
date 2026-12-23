@@ -30,11 +30,14 @@ command.
 Output goes directly to the files while the command runs, and the files remain
 until you remove them or the system cleans its temporary directory.
 
-Both files are opened in append mode, so everything a command writes to its
-standard output and error lands at the end of the file. On Linux, a command
-that opens its own output by path, as in `echo done > /dev/stdout` or
-`> /dev/stderr`, truncates the file first and loses the output saved so far. Use
-`>&1`, `>&2`, or `>> /dev/stdout` instead, which keep it.
+On Linux and macOS, both files are opened in append mode, so everything a
+command writes to its standard output and error lands at the end of the file.
+Opening the output by path still truncates it: on Linux, `echo done >
+/dev/stdout` or `> /dev/stderr` loses the output saved so far. Use `>&1`, `>&2`,
+or `>> /dev/stdout` instead, which keep it. Windows has no append mode that every
+shell accepts, so there a command that opens its output by path, for example
+`/dev/stderr` in Git Bash, can also leave NUL bytes or overwrite output; use
+`>&1` and `>&2` only.
 
 With `--async` (short form `-a`), paths are printed before the command starts so
 the files can be followed while it runs. The summary header, file sizes, and

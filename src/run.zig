@@ -178,7 +178,7 @@ pub fn execute(
     }
     if (status.oversized) |stream| writeOversized(stream, max_size.?, stderr) catch {};
 
-    finish(io, arena, .{
+    saveAndReport(io, arena, .{
         .lock = lock,
         .status = status,
         .directory = output_dir,
@@ -186,7 +186,7 @@ pub fn execute(
         .name = name,
         .options = parsed,
     }, stdout, stderr) catch |err| {
-        stderr.print("failed to save or print the command's results: {s}\n", .{@errorName(err)}) catch {};
+        stderr.print("failed to print the report: {s}\n", .{@errorName(err)}) catch {};
     };
 
     // Output that cannot be written is dropped so the final flush in main
@@ -205,7 +205,7 @@ fn writeOversized(stream: Output.StreamType, max_size: u64, stderr: *std.Io.Writ
     try stderr.print(" size limit and the command was killed; raise {s} or pass --unlimited\n", .{limit.key});
 }
 
-const Finished = struct {
+const CompletedRun = struct {
     lock: Lock,
     status: Child.Status,
     directory: std.Io.Dir,
@@ -216,18 +216,21 @@ const Finished = struct {
 
 /// Saves the status and prints the report. When another run has replaced this
 /// one, the files belong to that run, so they are neither changed nor reported.
-fn finish(io: std.Io, arena: std.mem.Allocator, run: Finished, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+fn saveAndReport(io: std.Io, arena: std.mem.Allocator, run: CompletedRun, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     if (!try run.lock.isHeld(io, run.directory)) {
         try stderr.print("run '{s}' was replaced or removed while its command ran; its results were not saved\n", .{run.name});
         return;
     }
 
-    try (Output.Status{
+    (Output.Status{
         .exit_code = run.status.code,
         .timed_out = run.status.timed_out,
         .oversized = run.status.oversized,
         .duration = run.status.duration,
-    }).save(io, run.directory);
+    }).save(io, run.directory) catch |err| {
+        try stderr.print("failed to save the command's results: {s}\n", .{@errorName(err)});
+        return;
+    };
     const output = try Output.read(io, arena, run.directory, run.path, run.options.stdout, run.options.stderr);
     try output.writeReport(io, run.directory, run.options.style, stdout);
     try stdout.flush();

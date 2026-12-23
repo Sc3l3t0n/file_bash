@@ -26,8 +26,8 @@ All notable changes to this project are documented here. The format follows
 - `fb last` works after a run with a 64-character name.
 - A shell that is missing from `PATH` fails with a message naming it before a
   named run's saved output is touched.
-- A command that opens its own output by path, such as `/dev/stderr`, no longer
-  leaves NUL bytes in the saved file, and output appended with
+- On Linux and macOS, a command that opens its own output by path, such as
+  `/dev/stderr`, no longer leaves NUL bytes in the saved file, and output appended with
   `>> /dev/stdout` is no longer overwritten.
 
 ## [0.2.1] - 2026-12-13

@@ -542,7 +542,7 @@ test "the command's exit code survives a report that cannot be printed" {
         var stderr_reader = child.stderr.?.readerStreaming(io, &.{});
         const stderr = try stderr_reader.interface.allocRemaining(sandbox.arena, .unlimited);
         try t.expectEqual(std.process.Child.Term{ .exited = 5 }, try child.wait(io));
-        try t.expectEqualStrings("failed to save or print the command's results: WriteFailed\n", stderr);
+        try t.expect(std.mem.startsWith(u8, stderr, "failed to print the report: "));
 
         // The results were saved before printing failed.
         const printed = try sandbox.fb(&.{ "print", name });
@@ -591,7 +591,7 @@ test "the command's exit code survives results that cannot be saved" {
     const result = try sandbox.finish(&blocked);
     try t.expectEqual(5, result.code);
     try t.expectEqualStrings("", result.stdout);
-    try t.expect(std.mem.startsWith(u8, result.stderr, "failed to save or print the command's results: "));
+    try t.expect(std.mem.startsWith(u8, result.stderr, "failed to save the command's results: "));
 
     const unremembered, const report = try sandbox.json(&.{ "--json", fixture ++ " --exit 6" });
     try t.expectEqual(6, unremembered.code);
@@ -675,6 +675,9 @@ test "a shell missing from PATH leaves the previous named run intact" {
 }
 
 test "output written after the command reopens its file by path leaves no gap" {
+    // Only Linux and macOS open the output files in append mode.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
     var sandbox = try Sandbox.init(arena_state.allocator());
