@@ -11,6 +11,20 @@ All notable changes to this project are documented here. The format follows
 - `fb install --print` writes the `fb` instruction section, markers included,
   to standard output without touching any file.
 
+### Changed
+
+- Each `--head` and `--tail` excerpt is capped at 32 KB, so one very long line
+  no longer floods the report. The marker of a cut excerpt gives the number of
+  bytes omitted, and JSON adds `head_truncated` or `tail_truncated`.
+
+### Fixed
+
+- `fb last` and `fb print` no longer show output of a running command that was
+  written after the reported size, and `--head` no longer keeps reading while
+  the command writes without newlines.
+- `--tail` no longer fails or shows wrong output when a running command
+  truncates its output file while `fb` reads it.
+
 ## [0.2.1] - 2026-12-13
 
 ### Fixed
