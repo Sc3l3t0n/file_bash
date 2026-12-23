@@ -80,8 +80,7 @@ pub fn execute(
     return 0;
 }
 
-/// A run is active while it holds a lock and has not saved its status. Its lock
-/// content is irrelevant, and an unreadable status does not prove it finished.
+/// A run is active while it holds a lock and has not saved its status.
 fn isActive(io: std.Io, output_dir: std.Io.Dir, name: []const u8) !bool {
     var run_dir = output_dir.openDir(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.NotDir, error.SymLinkLoop => return false,
@@ -94,8 +93,8 @@ fn isActive(io: std.Io, output_dir: std.Io.Dir, name: []const u8) !bool {
         else => return err,
     };
     const status = Status.read(io, run_dir) catch |err| switch (err) {
-        // A new run writes its lock before its status.
-        error.FileNotFound, error.InvalidRunStatus => return true,
+        // fb was killed after it wrote the lock and before it cleared the status.
+        error.FileNotFound => return true,
         else => return err,
     };
     return status == null;
@@ -103,17 +102,14 @@ fn isActive(io: std.Io, output_dir: std.Io.Dir, name: []const u8) !bool {
 
 /// Deletes the last pointer unless the run it names is still there.
 fn deleteStaleLast(io: std.Io, output_dir: std.Io.Dir) !bool {
-    // One byte more than the longest run name, so a longer value stays invalid.
-    var buffer: [65]u8 = undefined;
+    var buffer: [64]u8 = undefined;
     const id = output_dir.readFile(io, dir.last_filename, &buffer) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };
-    if (dir.validRunName(id)) {
-        if (output_dir.access(io, id, .{})) |_| return false else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        }
+    if (output_dir.access(io, id, .{})) |_| return false else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
     }
     try output_dir.deleteFile(io, dir.last_filename);
     return true;

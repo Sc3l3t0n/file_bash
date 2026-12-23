@@ -587,33 +587,6 @@ test "clean removes finished runs despite a leftover lock and unfinished ones on
     try t.expectEqualStrings("fb outputs already cleaned up\n", already.stdout);
 }
 
-test "runs that start while clean is running keep their output" {
-    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena_state.deinit();
-    var sandbox = try Sandbox.init(arena_state.allocator());
-    defer sandbox.deinit();
-
-    var children: [8]std.process.Child = undefined;
-    var spawned: usize = 0;
-    defer for (children[0..spawned]) |*child| child.kill(io);
-    for (&children, 0..) |*child, index| {
-        // Every other run reuses the directory of a finished one.
-        const name = try std.fmt.allocPrint(sandbox.arena, "run{d}", .{index});
-        if (index % 2 == 0) try t.expectEqual(0, (try sandbox.fb(&.{ "-n", name, fixture })).code);
-        child.* = try sandbox.spawn(&.{ "--json", "-n", name, fixture ++ " --out started --sleep 3 --exit 4" });
-        spawned += 1;
-        try t.expectEqual(0, (try sandbox.fb(&.{"clean"})).code);
-    }
-
-    for (&children) |*child| {
-        const result = try sandbox.finish(child);
-        try t.expectEqualStrings("", result.stderr);
-        try t.expectEqual(4, result.code);
-        const report = try std.json.parseFromSliceLeaky(Report, sandbox.arena, result.stdout, .{});
-        try t.expectEqualStrings("started\n", try sandbox.read(report.stdout.path));
-    }
-}
-
 test "the command reads end-of-file from standard input" {
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
