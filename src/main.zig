@@ -11,7 +11,7 @@ const usage =
     \\Usage: fb [run] [options] '<command>'
     \\       fb last [options]
     \\       fb print [options] <id>
-    \\       fb clean
+    \\       fb clean [--force]
     \\       fb install|init|uninstall [agents|claude|codex|antigravity|custom <path>]
     \\       fb install|init --print
     \\
@@ -19,7 +19,7 @@ const usage =
     \\  run        run a shell command and save stdout and stderr to files (default)
     \\  last       print saved output again without rerunning the command
     \\  print      print a saved run by ID without rerunning the command
-    \\  clean      remove all saved output from the fb output directory
+    \\  clean      remove saved output, keeping runs that are still active
     \\  install    install fb instructions into a global agent file (alias: init);
     \\             --print writes them to stdout instead
     \\  uninstall  remove fb instructions from a global agent file

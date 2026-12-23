@@ -116,6 +116,22 @@ pub fn openOutputs(
     return .{ .path = try std.fs.path.join(arena, &.{ temp_path, name }), .parent = parent };
 }
 
+/// Locked by runs and `fb clean`; the dot keeps it apart from every run name.
+pub const setup_lock_filename = ".setup-lock";
+
+/// Coordinates `fb clean` with starting runs; closing the file releases the lock.
+/// A run holds it shared while it creates and locks its directory and while it
+/// saves the last pointer. Clean holds it exclusively, so it never sees a run
+/// directory whose lock is still missing.
+pub fn lockSetup(io: std.Io, parent: std.Io.Dir, mode: std.Io.File.Lock) !std.Io.File {
+    const options: std.Io.Dir.CreateFileOptions = .{ .truncate = false, .lock = mode };
+    return parent.createFile(io, setup_lock_filename, options) catch |err| switch (err) {
+        // macOS may report this when several processes create the file at once.
+        error.FileNotFound => parent.createFile(io, setup_lock_filename, options),
+        else => err,
+    };
+}
+
 /// Rejects a directory that another user owns or can access, such as one created
 /// in advance under a shared /tmp. Windows relies on the per-user %TMP% ACL.
 fn checkPrivate(directory: std.Io.Dir) !void {

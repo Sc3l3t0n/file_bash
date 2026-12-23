@@ -10,6 +10,15 @@ All notable changes to this project are documented here. The format follows
 
 - `fb install --print` writes the `fb` instruction section, markers included,
   to standard output without touching any file.
+- `fb clean --force` also removes unfinished runs, such as those left behind by
+  a killed `fb`.
+
+### Fixed
+
+- `fb clean` keeps runs that are still active, including runs that start while
+  it is cleaning, and reports how many it kept. It used to delete their output,
+  and the run then failed with `FileNotFound` instead of returning its command's
+  exit code. `fb last` still works when it selects a kept run.
 
 ## [0.2.1] - 2026-12-13
 

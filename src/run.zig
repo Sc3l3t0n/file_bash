@@ -101,6 +101,10 @@ pub fn execute(
     const parent_dir = outputs.parent;
     defer parent_dir.close(io);
 
+    // Clean must not see the directory before it holds a lock.
+    const setup_lock = try dir.lockSetup(io, parent_dir, .shared);
+    defer setup_lock.close(io);
+
     // A named run reuses its directory; a random name must be fresh.
     parent_dir.createDir(io, name, dir.private_permissions) catch |err| {
         if (err != error.PathAlreadyExists or parsed.name == null) return err;
@@ -129,6 +133,7 @@ pub fn execute(
         }
     } else try Lock.write(io, output_dir);
     defer Lock.remove(io, output_dir) catch {};
+    setup_lock.unlock(io);
 
     try Output.Status.clear(io, output_dir);
     try output_dir.writeFile(io, .{ .sub_path = Output.command_filename, .data = parsed.source });
