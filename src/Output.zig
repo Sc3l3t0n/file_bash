@@ -503,7 +503,7 @@ test "read reports a running run from its lock and rejects an unfinished one wit
     try Status.clear(io, tmp.dir);
     try t.expectError(error.RunIncomplete, read(io, arena, tmp.dir, "/test/run", .{}, .{}));
 
-    try Lock.write(io, tmp.dir);
+    _ = try Lock.write(io, tmp.dir);
     const running = try read(io, arena, tmp.dir, "/test/run", .{}, .{});
     try t.expectEqual(null, running.exit_code);
     try t.expectEqual(8, running.stdout.size);

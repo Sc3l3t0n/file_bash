@@ -8,6 +8,8 @@
 //!   --stdin            write "stdin: <n> bytes" for the bytes read from stdin
 //!   --cwd              write the working directory
 //!   --sleep <seconds>  flush output, then sleep for the given seconds
+//!   --await <file>     flush output, then wait until the file exists, at most 30 seconds
+//!   --reopen-err <line>  flush output, then truncate the stderr file by path and write the line
 //!   --hang             sleep until killed
 //!   --exit <code>      exit with the code
 const std = @import("std");
@@ -20,6 +22,8 @@ const Flag = enum {
     @"--stdin",
     @"--cwd",
     @"--sleep",
+    @"--await",
+    @"--reopen-err",
     @"--hang",
     @"--exit",
 };
@@ -42,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
     while (index < args.len) : (index += 1) {
         const flag = std.meta.stringToEnum(Flag, args[index]) orelse return error.UnknownFlag;
         switch (flag) {
-            .@"--out", .@"--err", .@"--out-bytes", .@"--sleep", .@"--exit" => {
+            .@"--out", .@"--err", .@"--out-bytes", .@"--sleep", .@"--await", .@"--reopen-err", .@"--exit" => {
                 index += 1;
                 if (index == args.len) return error.MissingValue;
             },
@@ -69,6 +73,30 @@ pub fn main(init: std.process.Init) !void {
                 try stdout.flush();
                 try stderr.flush();
                 try io.sleep(.fromSeconds(try std.fmt.parseUnsigned(i64, value, 10)), .awake);
+            },
+            .@"--await" => {
+                try stdout.flush();
+                try stderr.flush();
+                const cwd = std.Io.Dir.cwd();
+                for (0..1500) |_| {
+                    cwd.access(io, value, .{}) catch |err| switch (err) {
+                        error.FileNotFound => {
+                            try io.sleep(.fromMilliseconds(20), .awake);
+                            continue;
+                        },
+                        else => return err,
+                    };
+                    break;
+                } else return error.AwaitedFileMissing;
+            },
+            .@"--reopen-err" => {
+                try stderr.flush();
+                var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const path = path_buffer[0..try std.Io.File.stderr().realPath(io, &path_buffer)];
+                const reopened = try std.Io.Dir.cwd().createFile(io, path, .{});
+                defer reopened.close(io);
+                try reopened.writeStreamingAll(io, value);
+                try reopened.writeStreamingAll(io, "\n");
             },
             .@"--hang", .@"--exit" => {
                 // Output must reach the files before the fixture hangs or exits.

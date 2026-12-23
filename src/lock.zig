@@ -4,7 +4,7 @@ const std = @import("std");
 
 pub const filename = "lock";
 
-/// Wall-clock start time; the lock file stores it as decimal Unix seconds.
+/// Wall-clock start time; the first line of the lock file stores it as decimal Unix seconds.
 const clock: std.Io.Clock = .real;
 
 /// Written when a run starts and removed when it finishes. A lock left behind
@@ -12,6 +12,18 @@ const clock: std.Io.Clock = .real;
 pub const Lock = struct {
     /// Unix seconds when the run started.
     started: i64,
+    /// Random value on the second line that tells this run from one that
+    /// replaced it; null for locks written before fb stored it.
+    token: ?u128 = null,
+
+    /// Fits the longest start time, a token in hexadecimal, and two line endings.
+    const max_size = 20 + 32 + 2;
+
+    fn init(io: std.Io) Lock {
+        var token: [16]u8 = undefined;
+        io.random(&token);
+        return .{ .started = clock.now(io).toSeconds(), .token = @bitCast(token) };
+    }
 
     /// Returns the lock in `directory`, or null when no run holds it.
     pub fn read(io: std.Io, directory: std.Io.Dir) !?Lock {
@@ -21,11 +33,23 @@ pub const Lock = struct {
         };
         defer file.close(io);
 
-        var bytes: [24]u8 = undefined;
+        var bytes: [max_size]u8 = undefined;
         const length = try file.readPositionalAll(io, &bytes, 0);
         const text = std.mem.trimEnd(u8, bytes[0..length], "\r\n");
+        const started, const token = std.mem.cutScalar(u8, text, '\n') orelse .{ text, null };
 
-        return .{ .started = std.fmt.parseInt(i64, text, 10) catch return error.InvalidRunLock };
+        return .{
+            .started = std.fmt.parseInt(i64, started, 10) catch return error.InvalidRunLock,
+            .token = if (token) |digits| std.fmt.parseInt(u128, digits, 16) catch return error.InvalidRunLock else null,
+        };
+    }
+
+    /// Reports whether `directory` still holds this lock, rather than none or
+    /// that of a run which replaced this one.
+    pub fn isHeld(lock: Lock, io: std.Io, directory: std.Io.Dir) !bool {
+        const current = try read(io, directory) orelse return false;
+
+        return std.meta.eql(lock, current);
     }
 
     /// Time since the run started; zero when the lock was written in the future.
@@ -33,29 +57,33 @@ pub const Lock = struct {
         return .fromSeconds(@max(clock.now(io).toSeconds() - lock.started, 0));
     }
 
-    /// Records the current wall-clock time; replaces any stale lock.
-    pub fn write(io: std.Io, directory: std.Io.Dir) !void {
+    /// Locks `directory` for a new run; replaces any stale lock.
+    pub fn write(io: std.Io, directory: std.Io.Dir) !Lock {
+        const lock: Lock = .init(io);
         var file = try directory.createFileAtomic(io, filename, .{ .replace = true });
         defer file.deinit(io);
 
-        try writeStarted(io, file.file);
+        try lock.writeTo(io, file.file);
         try file.replace(io);
+
+        return lock;
     }
 
     pub const Acquisition = union(enum) {
-        acquired,
+        acquired: Lock,
         /// Another run holds the lock; it was left in place.
         conflict: Lock,
     };
 
-    /// Records the current wall-clock time unless another run holds the lock.
+    /// Locks `directory` for a new run unless another run holds the lock.
     /// The lock appears with its content in one step and never replaces an
     /// existing one, so exactly one of several concurrent runs acquires it.
     pub fn acquire(io: std.Io, directory: std.Io.Dir) !Acquisition {
+        const lock: Lock = .init(io);
         var file = try directory.createFileAtomic(io, filename, .{ .replace = false });
         defer file.deinit(io);
 
-        try writeStarted(io, file.file);
+        try lock.writeTo(io, file.file);
         while (true) {
             file.link(io) catch |err| switch (err) {
                 // A lock removed before it could be read belonged to a run
@@ -63,18 +91,19 @@ pub const Lock = struct {
                 error.PathAlreadyExists => if (try read(io, directory)) |held| return .{ .conflict = held } else continue,
                 else => return err,
             };
-            return .acquired;
+            return .{ .acquired = lock };
         }
     }
 
-    fn writeStarted(io: std.Io, file: std.Io.File) !void {
-        var bytes: [24]u8 = undefined;
-        const text = try std.fmt.bufPrint(&bytes, "{d}\n", .{clock.now(io).toSeconds()});
+    fn writeTo(lock: Lock, io: std.Io, file: std.Io.File) !void {
+        var bytes: [max_size]u8 = undefined;
+        const text = try std.fmt.bufPrint(&bytes, "{d}\n{x:0>32}\n", .{ lock.started, lock.token.? });
         try file.writeStreamingAll(io, text);
     }
 
-    /// Removes the lock; a missing file is not an error.
-    pub fn remove(io: std.Io, directory: std.Io.Dir) !void {
+    /// Removes the lock unless another run has replaced it.
+    pub fn remove(lock: Lock, io: std.Io, directory: std.Io.Dir) !void {
+        if (!try lock.isHeld(io, directory)) return;
         directory.deleteFile(io, filename) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return err,
@@ -128,21 +157,47 @@ test "lock round trip, removal, and invalid content" {
     defer tmp.cleanup();
 
     try t.expectEqual(null, try Lock.read(io, tmp.dir));
-    try Lock.remove(io, tmp.dir);
 
-    try Lock.write(io, tmp.dir);
-    const lock = (try Lock.read(io, tmp.dir)).?;
+    const lock = try Lock.write(io, tmp.dir);
+    try t.expectEqual(lock, (try Lock.read(io, tmp.dir)).?);
+    try t.expect(try lock.isHeld(io, tmp.dir));
     const now = clock.now(io).toSeconds();
     try t.expect(lock.started <= now and lock.started + 60 > now);
 
-    try Lock.remove(io, tmp.dir);
+    try lock.remove(io, tmp.dir);
     try t.expectEqual(null, try Lock.read(io, tmp.dir));
+    try t.expect(!try lock.isHeld(io, tmp.dir));
+    try lock.remove(io, tmp.dir);
 
     try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = "soon\n" });
     try t.expectError(error.InvalidRunLock, Lock.read(io, tmp.dir));
 
     try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = "1700000000\r\n" });
-    try t.expectEqual(1700000000, (try Lock.read(io, tmp.dir)).?.started);
+    try t.expectEqual(Lock{ .started = 1700000000 }, (try Lock.read(io, tmp.dir)).?);
+
+    for ([_][]const u8{ "1700000000\nsoon\n", "1700000000\n\n1\n" }) |data| {
+        try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = data });
+        try t.expectError(error.InvalidRunLock, Lock.read(io, tmp.dir));
+    }
+}
+
+test "a replaced lock is no longer held and stays in place" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const replaced = try Lock.write(io, tmp.dir);
+    const current = try Lock.write(io, tmp.dir);
+    try t.expect(!try replaced.isHeld(io, tmp.dir));
+    try replaced.remove(io, tmp.dir);
+    try t.expect(try current.isHeld(io, tmp.dir));
+
+    // An older fb replaced the lock within the same second.
+    var bytes: [24]u8 = undefined;
+    const old_format = try std.fmt.bufPrint(&bytes, "{d}\n", .{current.started});
+    try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = old_format });
+    try t.expect(!try current.isHeld(io, tmp.dir));
 }
 
 test "acquire takes a free lock and leaves a held one unchanged" {
@@ -151,8 +206,8 @@ test "acquire takes a free lock and leaves a held one unchanged" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
 
-    try t.expectEqual(Lock.Acquisition.acquired, try Lock.acquire(io, tmp.dir));
-    const lock = (try Lock.read(io, tmp.dir)).?;
+    const lock = (try Lock.acquire(io, tmp.dir)).acquired;
+    try t.expectEqual(lock, (try Lock.read(io, tmp.dir)).?);
     const now = clock.now(io).toSeconds();
     try t.expect(lock.started <= now and lock.started + 60 > now);
 

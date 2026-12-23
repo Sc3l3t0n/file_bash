@@ -135,6 +135,24 @@ const Sandbox = struct {
         };
     }
 
+    /// Waits until the named run has written `line` and reports it.
+    fn awaitOutput(sandbox: *Sandbox, name: []const u8, line: []const u8) !Report {
+        for (0..1500) |_| {
+            const result = try sandbox.fb(&.{ "print", "--json", "--out:head", "1", name });
+            if (result.stdout.len > 0) {
+                const report = try std.json.parseFromSliceLeaky(Report, sandbox.arena, result.stdout, .{});
+                if (std.mem.eql(u8, report.stdout.head.?, line)) return report;
+            }
+            try io.sleep(.fromMilliseconds(20), .awake);
+        }
+        return error.OutputMissing;
+    }
+
+    /// Lets a fixture waiting with `--await <file>` continue.
+    fn release(sandbox: *Sandbox, file: []const u8) !void {
+        try sandbox.tmp.dir.writeFile(io, .{ .sub_path = file, .data = "" });
+    }
+
     /// Runs fb with `--json` reporting and parses the report.
     fn json(sandbox: *Sandbox, args: []const []const u8) !struct { Result, Report } {
         const result = try sandbox.fb(args);
@@ -446,6 +464,239 @@ test "only one of several concurrent runs of a name starts its command" {
     );
     const lock_path = try std.fs.path.join(sandbox.arena, &.{ report.directory(), "lock" });
     try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, lock_path, .{}));
+}
+
+test "a run replaced with --overwrite leaves the new run's lock and status alone" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    // The replaced run ends once while the new run is still running and once
+    // after it has finished.
+    for ([_]bool{ false, true }) |new_first| {
+        const name = if (new_first) "finished" else "running";
+        const old_release = try std.fmt.allocPrint(sandbox.arena, "{s}-old", .{name});
+        const new_release = try std.fmt.allocPrint(sandbox.arena, "{s}-new", .{name});
+        const old_command = try std.fmt.allocPrint(sandbox.arena, fixture ++ " --out old --await {s} --exit 3", .{old_release});
+        const new_command = try std.fmt.allocPrint(sandbox.arena, fixture ++ " --out new --await {s} --exit 9", .{new_release});
+
+        var old = try sandbox.spawn(&.{ "-n", name, old_command });
+        defer old.kill(io);
+        _ = try sandbox.awaitOutput(name, "old\n");
+        var new = try sandbox.spawn(&.{ "-n", name, "--overwrite", new_command });
+        defer new.kill(io);
+        const started = try sandbox.awaitOutput(name, "new\n");
+        const lock_path = try std.fs.path.join(sandbox.arena, &.{ started.directory(), "lock" });
+
+        if (new_first) {
+            try sandbox.release(new_release);
+            try t.expectEqual(9, (try sandbox.finish(&new)).code);
+        }
+
+        try sandbox.release(old_release);
+        const replaced = try sandbox.finish(&old);
+        try t.expectEqual(3, replaced.code);
+        try t.expectEqualStrings("", replaced.stdout);
+        try t.expectEqualStrings(
+            try std.fmt.allocPrint(sandbox.arena, "run '{s}' was replaced or removed while its command ran; its results were not saved\n", .{name}),
+            replaced.stderr,
+        );
+
+        if (!new_first) {
+            _, const running = try sandbox.json(&.{ "print", "--json", name });
+            try t.expectEqual(null, running.exit_code);
+            try std.Io.Dir.cwd().access(io, lock_path, .{});
+            try sandbox.release(new_release);
+            try t.expectEqual(9, (try sandbox.finish(&new)).code);
+        }
+
+        _, const finished = try sandbox.json(&.{ "print", "--json", name });
+        try t.expectEqual(9, finished.exit_code);
+        try t.expectEqualStrings(new_command, finished.command.?);
+        try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, lock_path, .{}));
+    }
+}
+
+test "the command's exit code survives a report that cannot be printed" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    // One report fits fb's output buffer; the excerpt makes the other exceed it.
+    for ([_]bool{ false, true }) |with_excerpt| {
+        const name = if (with_excerpt) "long" else "short";
+        const command = try std.fmt.allocPrint(sandbox.arena, fixture ++ " --out ready --await {s} --out-bytes 8192 --exit 5", .{name});
+        var child = try sandbox.spawn(if (with_excerpt) &.{ "-n", name, "--tail", "1", command } else &.{ "-n", name, command });
+        defer child.kill(io);
+        _ = try sandbox.awaitOutput(name, "ready\n");
+
+        // Nobody reads fb's standard output any more.
+        child.stdout.?.close(io);
+        child.stdout = null;
+        try sandbox.release(name);
+
+        var stderr_reader = child.stderr.?.readerStreaming(io, &.{});
+        const stderr = try stderr_reader.interface.allocRemaining(sandbox.arena, .unlimited);
+        try t.expectEqual(std.process.Child.Term{ .exited = 5 }, try child.wait(io));
+        try t.expect(std.mem.startsWith(u8, stderr, "failed to print the report: "));
+
+        // The results were saved before printing failed.
+        const printed = try sandbox.fb(&.{ "print", name });
+        try t.expectEqual(5, printed.code);
+    }
+}
+
+test "the exit code survives a closed standard output and error" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    var child = try sandbox.spawn(&.{ "-n", "closed", "-t", "2s", fixture ++ " --out ready --hang" });
+    defer child.kill(io);
+    _ = try sandbox.awaitOutput("closed", "ready\n");
+    child.stdout.?.close(io);
+    child.stdout = null;
+    child.stderr.?.close(io);
+    child.stderr = null;
+    try t.expectEqual(std.process.Child.Term{ .exited = 124 }, try child.wait(io));
+}
+
+test "the command's exit code survives results that cannot be saved" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const command = fixture ++ " --out ready --await release --exit 5";
+    var blocked = try sandbox.spawn(&.{ "-n", "blocked", command });
+    defer blocked.kill(io);
+    const started = try sandbox.awaitOutput("blocked", "ready\n");
+
+    // A directory in place of the status file makes saving it fail.
+    var directory = try std.Io.Dir.cwd().openDir(io, started.directory(), .{});
+    defer directory.close(io);
+    try directory.deleteFile(io, "status");
+    try directory.createDir(io, "status", .default_dir);
+    // The same goes for the file that selects the last run.
+    const last_path = try std.fs.path.join(sandbox.arena, &.{ std.fs.path.dirname(started.directory()).?, "last" });
+    try std.Io.Dir.cwd().deleteFile(io, last_path);
+    try std.Io.Dir.cwd().createDir(io, last_path, .default_dir);
+
+    try sandbox.release("release");
+    const result = try sandbox.finish(&blocked);
+    try t.expectEqual(5, result.code);
+    try t.expectEqualStrings("", result.stdout);
+    try t.expect(std.mem.startsWith(u8, result.stderr, "failed to save the command's results: "));
+
+    const unremembered, const report = try sandbox.json(&.{ "--json", fixture ++ " --exit 6" });
+    try t.expectEqual(6, unremembered.code);
+    try t.expectEqual(6, report.exit_code);
+    try t.expect(std.mem.startsWith(u8, unremembered.stderr, "failed to save the run ID for 'fb last': "));
+}
+
+test "the command's exit code survives a deleted run directory" {
+    // Windows keeps the directory while the command holds its output files open.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    var child = try sandbox.spawn(&.{ "-n", "deleted", fixture ++ " --out ready --await release --exit 5" });
+    defer child.kill(io);
+    const started = try sandbox.awaitOutput("deleted", "ready\n");
+    try std.Io.Dir.cwd().deleteTree(io, started.directory());
+    try sandbox.release("release");
+
+    const result = try sandbox.finish(&child);
+    try t.expectEqual(5, result.code);
+    try t.expectEqualStrings("", result.stdout);
+    try t.expectEqualStrings(
+        "run 'deleted' was replaced or removed while its command ran; its results were not saved\n",
+        result.stderr,
+    );
+}
+
+test "last reports a run with the longest allowed name" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const name: [64]u8 = @splat('n');
+    _, const report = try sandbox.json(&.{ "--json", "-n", &name, fixture ++ " --out done --exit 4" });
+    const last, const last_report = try sandbox.json(&.{ "last", "--json" });
+    try t.expectEqual(4, last.code);
+    try t.expectEqualStrings(report.stdout.path, last_report.stdout.path);
+
+    const too_long: [65]u8 = @splat('n');
+    try t.expectEqual(2, (try sandbox.fb(&.{ "-n", &too_long, fixture })).code);
+}
+
+test "a shell missing from PATH leaves the previous named run intact" {
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    _, const previous = try sandbox.json(&.{ "--json", "-n", "build", fixture ++ " --out precious --exit 3" });
+
+    // Only the fixture remains on PATH; nu in it is a directory, not a program.
+    const fixture_directory = try std.Io.Dir.cwd().realPathFileAlloc(io, test_options.fixture_directory, sandbox.arena);
+    try sandbox.tmp.dir.createDir(io, "bin", .default_dir);
+    try sandbox.tmp.dir.createDir(io, "bin/nu", .default_dir);
+    const bin = try std.fs.path.join(sandbox.arena, &.{ sandbox.path, "bin" });
+    try sandbox.environ.put("PATH", try std.fmt.allocPrint(sandbox.arena, "{s}{c}{s}", .{ fixture_directory, std.fs.path.delimiter, bin }));
+    for ([_][]const u8{ "fish", "nu" }) |shell| {
+        try sandbox.environ.put("FILE_BASH_SHELL", shell);
+        for ([_][]const []const u8{ &.{ "-n", "build", fixture }, &.{fixture} }) |args| {
+            const refused = try sandbox.fb(args);
+            try t.expectEqual(1, refused.code);
+            try t.expectEqualStrings("", refused.stdout);
+            try t.expectEqualStrings(
+                try std.fmt.allocPrint(sandbox.arena, "shell '{s}' was not found on PATH; install it or set FILE_BASH_SHELL to an available shell\n", .{shell}),
+                refused.stderr,
+            );
+        }
+    }
+
+    for ([_][]const []const u8{ &.{ "print", "--json", "build" }, &.{ "last", "--json" } }) |args| {
+        const saved, const report = try sandbox.json(args);
+        try t.expectEqual(3, saved.code);
+        try t.expectEqualDeep(previous, report);
+        try t.expectEqualStrings("precious\n", try sandbox.read(report.stdout.path));
+    }
+}
+
+test "output written after the command reopens its file by path leaves no gap" {
+    // Only Linux and macOS open the output files in append mode.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    _, const report = try sandbox.json(&.{ "--json", fixture ++ " --err first --err second --reopen-err third --err fourth" });
+    try t.expectEqual(0, report.exit_code);
+    // Reopening truncates the earlier lines.
+    try t.expectEqualStrings("third\nfourth\n", try sandbox.read(report.stderr.path));
+}
+
+test "output appended through /dev/stdout is kept" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    _, const report = try sandbox.json(&.{ "--json", "echo first; echo second >>/dev/stdout; echo third" });
+    try t.expectEqualStrings("first\nsecond\nthird\n", try sandbox.read(report.stdout.path));
 }
 
 test "last and print report saved runs until clean removes them" {

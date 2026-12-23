@@ -124,7 +124,7 @@ test "print reports an explicit saved ID without changing last" {
         stopped_err.written(),
     );
 
-    try Lock.write(io, active);
+    _ = try Lock.write(io, active);
     var running_out: std.Io.Writer.Allocating = .init(arena);
     var running_err: std.Io.Writer.Allocating = .init(arena);
     try t.expectEqual(0, try execute(io, arena, &.{ "--out:tail", "1", "active" }, &environ, &running_out.writer, &running_err.writer));
