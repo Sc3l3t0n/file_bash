@@ -53,6 +53,8 @@ const Sandbox = struct {
     path: []const u8,
     /// Absolute path of the built fb; the build passes it relative to the build root.
     fb_path: []const u8,
+    /// Absolute path of the directory holding the fixture program.
+    fixture_directory: []const u8,
     environ: std.process.Environ.Map,
 
     fn init(arena: std.mem.Allocator) !Sandbox {
@@ -81,7 +83,7 @@ const Sandbox = struct {
             try environ.put(key, try t.environ.getAlloc(arena, key));
         };
 
-        return .{ .arena = arena, .tmp = tmp, .path = path, .fb_path = fb_path, .environ = environ };
+        return .{ .arena = arena, .tmp = tmp, .path = path, .fb_path = fb_path, .fixture_directory = fixture_directory, .environ = environ };
     }
 
     fn deinit(sandbox: *Sandbox) void {
@@ -144,6 +146,17 @@ const Sandbox = struct {
 
     fn read(sandbox: *Sandbox, path: []const u8) ![]const u8 {
         return std.Io.Dir.cwd().readFileAlloc(io, path, sandbox.arena, .unlimited);
+    }
+
+    /// Copies the fixture program to a path in the sandbox directory.
+    fn plantFixture(sandbox: *Sandbox, sub_path: []const u8) !void {
+        const source = try std.fs.path.join(sandbox.arena, &.{ sandbox.fixture_directory, fixture ++ ".exe" });
+        try std.Io.Dir.cwd().copyFile(source, sandbox.tmp.dir, sub_path, io, .{});
+    }
+
+    /// The sandbox directory as a UNC path through the drive's administrative share.
+    fn networkPath(sandbox: *Sandbox) ![]const u8 {
+        return std.fmt.allocPrint(sandbox.arena, "\\\\localhost\\{c}${s}", .{ sandbox.path[0], sandbox.path[2..] });
     }
 
     /// Replaces the run directory with `<run>` and the duration with `<time>`.
@@ -601,4 +614,152 @@ test "invalid arguments report the problem and exit with 2" {
             (if (builtin.os.tag == .windows) "; Windows device names are also reserved" else "") ++ "\n",
         invalid_name.stderr,
     );
+}
+
+test "cmd receives the command with its double quotes unchanged" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    _, const echoed = try sandbox.json(&.{ "--json", "echo \"hello world\"" });
+    try t.expectEqualStrings("\"hello world\"\r\n", try sandbox.read(echoed.stdout.path));
+
+    _, const chained = try sandbox.json(&.{ "--json", fixture ++ " --out \"a & b\" && " ++ fixture ++ " --out \"c d\"" });
+    try t.expectEqualStrings("a & b\nc d\n", try sandbox.read(chained.stdout.path));
+}
+
+test "cmd runs a program from a quoted path" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    try sandbox.tmp.dir.createDir(io, "with space", .default_dir);
+    try sandbox.plantFixture("with space/program.exe");
+    const command = try std.fmt.allocPrint(sandbox.arena, "\"{s}\\with space\\program.exe\" --out \"hello world\"", .{sandbox.path});
+    const result, const report = try sandbox.json(&.{ "--json", command });
+    try t.expectEqualStrings("hello world\n", try sandbox.read(report.stdout.path));
+    try t.expectEqual(0, result.code);
+}
+
+test "cmd runs every line of a multi-line command" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const result, const report = try sandbox.json(&.{ "--json", fixture ++ " --out one\n" ++ fixture ++ " --out two --exit 3" });
+    try t.expectEqualStrings("one\ntwo\n", try sandbox.read(report.stdout.path));
+    try t.expectEqual(3, result.code);
+}
+
+test "PowerShell runs every line of a multi-line command" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+    try sandbox.environ.put("FILE_BASH_SHELL", "powershell");
+
+    _, const report = try sandbox.json(&.{ "--json", fixture ++ " --out one\n" ++ fixture ++ " --out \"two words\"" });
+    try t.expectEqualStrings("one\ntwo words\n", try sandbox.read(report.stdout.path));
+}
+
+test "exit codes above 255 are reported as 255" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    for ([_][]const u8{ "exit 255", "exit 256", "exit 300", "exit -1" }) |command| {
+        const limited, const report = try sandbox.json(&.{ "--json", command });
+        try t.expectEqual(255, limited.code);
+        try t.expectEqual(255, report.exit_code);
+
+        const unlimited, _ = try sandbox.json(&.{ "--json", "--unlimited", command });
+        try t.expectEqual(255, unlimited.code);
+    }
+}
+
+test "shells planted in the working directory are not run" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+    const arena = sandbox.arena;
+
+    // `fish` is a script on PATH, so the test does not depend on installed shells.
+    try sandbox.tmp.dir.createDir(io, "bin", .default_dir);
+    try sandbox.tmp.dir.writeFile(io, .{ .sub_path = "bin/fish.bat", .data = "@echo safe\r\n" });
+    try sandbox.environ.put("PATH", try std.fmt.allocPrint(arena, "{s}\\bin;{s}", .{ sandbox.path, sandbox.environ.get("PATH").? }));
+
+    try sandbox.tmp.dir.createDir(io, "checkout", .default_dir);
+    for ([_][]const u8{ "", "checkout/" }) |directory| {
+        for ([_][]const u8{ "cmd.exe", "powershell.exe" }) |name| {
+            try sandbox.plantFixture(try std.mem.concat(arena, u8, &.{ directory, name }));
+        }
+        const script = try std.mem.concat(arena, u8, &.{ directory, "fish.bat" });
+        try sandbox.tmp.dir.writeFile(io, .{ .sub_path = script, .data = "@echo planted\r\n" });
+    }
+
+    var planted_runs: usize = 0;
+    for ([_][]const u8{ "cmd", "powershell", "fish" }) |shell| {
+        try sandbox.environ.put("FILE_BASH_SHELL", shell);
+        for ([_][]const u8{ ".", "checkout" }) |directory| {
+            for ([_][]const []const u8{ &.{ "--json", "echo safe" }, &.{ "--json", "-C", directory, "echo safe" } }) |args| {
+                _, const report = try sandbox.json(args);
+                const output = try sandbox.read(report.stdout.path);
+                if (std.mem.eql(u8, output, "safe\r\n")) continue;
+                planted_runs += 1;
+                std.debug.print("{s} in {s} ran a planted shell: '{s}'\n", .{ shell, args[1], output });
+            }
+        }
+    }
+    try t.expectEqual(0, planted_runs);
+}
+
+test "-C keeps the path of a mapped network drive" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const share = try sandbox.networkPath();
+    const drive = "Q:";
+    const mapped = try std.process.run(sandbox.arena, io, .{ .argv = &.{ "net", "use", drive, share } });
+    if (!mapped.term.success()) {
+        std.debug.print("net use {s} {s} failed: {s}\n", .{ drive, share, mapped.stderr });
+        return error.SkipZigTest;
+    }
+    defer if (std.process.run(sandbox.arena, io, .{ .argv = &.{ "net", "use", drive, "/delete", "/y" } })) |_| {} else |_| {};
+
+    _, const report = try sandbox.json(&.{ "--json", "-C", drive ++ "\\", fixture ++ " --cwd" });
+    try t.expectEqualStrings(drive ++ "\\\n", try sandbox.read(report.stdout.path));
+}
+
+test "-C runs cmd in a UNC directory" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const share = try sandbox.networkPath();
+    _, const report = try sandbox.json(&.{ "--json", "-C", share, fixture ++ " --cwd" });
+    try t.expectEqualStrings(try std.fmt.allocPrint(sandbox.arena, "{s}\n", .{share}), try sandbox.read(report.stdout.path));
 }
