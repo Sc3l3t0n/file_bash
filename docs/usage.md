@@ -51,10 +51,10 @@ which it started; the file is removed when the run finishes. Reusing a name
 whose lock still exists fails with exit code 1 and reports how long ago the
 lock was written, so a still-running command is not clobbered. Wait for the
 run to finish. Use `--overwrite` only after confirming the lock is stale, for
-example because `fb` itself was killed with `SIGKILL` or the process no longer exists; an
-overwrite while the old command is still writing corrupts its output and lets
-the old run remove the new lock when it exits. `--overwrite` requires `--name`.
-Unnamed runs use random IDs.
+example because `fb` itself was killed with `SIGKILL` or the process no longer
+exists; an overwrite while the old command is still writing corrupts its output
+and lets the old run remove the new lock when it exits. `--overwrite` requires
+`--name`. Unnamed runs use random IDs.
 `fb last`, `fb print`, and `fb clean` also work with named runs.
 
 Run `fb last` to report the latest run's output again without rerunning the
@@ -82,8 +82,9 @@ checked while the command continues. The header reads `[fb running]` with
 the time since the run started, sizes and excerpts cover the output written so
 far, JSON reports `exit_code` as `null`, and `fb` returns 0 after a note on
 stderr. A run whose `fb` process was killed with `SIGKILL`, or stopped in any way
-on Windows, keeps its lock and reports as running indefinitely. A run that stopped without a status and without a lock,
-because `fb` failed before the command finished, reports an error and returns 1.
+on Windows, keeps its lock and reports as running indefinitely. A run that
+stopped without a status and without a lock, because `fb` failed before the
+command finished, reports an error and returns 1.
 
 Each run writes only its ID to `file_bash/last` after successfully starting the
 shell. A failed start leaves the previous run ID unchanged. The run directory

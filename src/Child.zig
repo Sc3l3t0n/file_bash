@@ -11,6 +11,9 @@ process: std.process.Child,
 /// Job holding a bounded command and its descendants on Windows, so a kill
 /// reaches the whole command tree; null for an unbounded run.
 job: Job,
+/// Whether the command has a timeout or a size limit and so its own process
+/// group or job.
+bounded: bool,
 timeout: ?std.Io.Duration,
 max_size: ?u64,
 /// Borrowed file receiving the command's stdout; measured while the command runs.
@@ -64,6 +67,7 @@ pub fn spawn(io: std.Io, arena: std.mem.Allocator, options: Options) !Child {
     return .{
         .process = process,
         .job = job,
+        .bounded = bounded,
         .timeout = options.timeout,
         .max_size = options.max_size,
         .stdout = options.stdout,
@@ -106,8 +110,8 @@ pub const Status = struct {
         };
     }
 
-    fn fromKill(kill: Kill) Status {
-        return switch (kill) {
+    fn fromStop(reason: StopReason) Status {
+        return switch (reason) {
             .timeout => .{ .code = @backingInt(KillCode.timeout), .timed_out = true },
             .oversized => |stream| .{ .code = @backingInt(KillCode.oversized), .oversized = stream },
             .interrupted => |signal| .{ .code = signal.exitCode(), .interrupted = signal },
@@ -115,8 +119,8 @@ pub const Status = struct {
     }
 };
 
-/// Why fb terminated the command before it exited on its own.
-const Kill = union(enum) {
+/// Why fb ended the command, or asked an unbounded one to end.
+const StopReason = union(enum) {
     timeout,
     oversized: Output.StreamType,
     interrupted: interrupt.Signal,
@@ -144,7 +148,7 @@ const Event = union(enum) {
     finished: Waited,
     expired: std.Io.Cancelable!void,
     oversized: std.Io.File.LengthError!?Output.StreamType,
-    interrupted: ?interrupt.Signal,
+    interrupted: void,
 };
 
 fn waitProcess(io: std.Io, process: *std.process.Child) Waited {
@@ -182,11 +186,7 @@ fn killTarget(child: *const Child) ?std.process.Child.Id {
     if (builtin.os.tag == .windows) return child.job;
 
     const id = child.process.id.?;
-    return if (child.isBounded()) -id else id;
-}
-
-fn isBounded(child: *const Child) bool {
-    return child.timeout != null or child.max_size != null;
+    return if (child.bounded) -id else id;
 }
 
 fn waitForEnd(child: *Child, io: std.Io) !Status {
@@ -198,9 +198,7 @@ fn waitForEnd(child: *Child, io: std.Io) !Status {
     defer select.cancelDiscard();
     // A command left running after an error would outlive fb and keep its
     // inherited output handles open.
-    errdefer if (target) |id| {
-        _ = terminate(id) catch {};
-    };
+    errdefer if (target) |id| terminate(id) catch {};
 
     try select.concurrent(.finished, waitProcess, .{ io, &child.process });
     // Asynchronous tasks may run inline and would block here for the whole timeout.
@@ -211,31 +209,44 @@ fn waitForEnd(child: *Child, io: std.Io) !Status {
     try select.concurrent(.interrupted, interrupt.wait, .{io});
 
     // Several reasons may arise before the reap completes; only the first one counts.
-    var kill: ?Kill = null;
+    var first: ?StopReason = null;
     while (true) {
-        const reason: Kill = switch (try select.await()) {
+        const reason: StopReason = switch (try select.await()) {
             .finished => |result| {
-                const status: Status = .fromTerm(try result);
-                return if (kill) |first| .fromKill(first) else status;
+                const term = try result;
+                // A signal received just before the command ended counts too.
+                if (first == null) if (interrupt.take()) |signal| {
+                    first = .{ .interrupted = signal };
+                };
+                const stop = first orelse return .fromTerm(term);
+                return if (stop != .interrupted and endedItself(term)) .fromTerm(term) else .fromStop(stop);
             },
             .expired => |result| expired: {
                 try result;
                 break :expired .timeout;
             },
             .oversized => |result| .{ .oversized = (try result) orelse continue },
-            .interrupted => |signal| .{ .interrupted = signal orelse continue },
+            .interrupted => .{ .interrupted = interrupt.take() orelse continue },
         };
 
-        const outcome = if (child.isBounded())
-            if (kill == null) try terminate(target.?) else continue
-        else outcome: {
+        if (!child.bounded) {
+            try forward(target.?, reason.interrupted);
             // Later signals reach the command too.
             try select.concurrent(.interrupted, interrupt.wait, .{io});
-            break :outcome try forward(target.?, reason.interrupted);
-        };
-        // A command that already finished keeps its own exit status.
-        if (kill == null and outcome == .delivered) kill = reason;
+        } else if (first == null) try terminate(target.?);
+        if (first == null) first = reason;
     }
+}
+
+/// Whether the command exited before the kill reached it. Windows does not
+/// tell how a process ended.
+fn endedItself(term: std.process.Child.Term) bool {
+    if (builtin.os.tag == .windows) return false;
+
+    return switch (term) {
+        .signal => |signal| signal != .KILL,
+        else => true,
+    };
 }
 
 const Override = struct { key: []const u8, value: []const u8 };
@@ -282,42 +293,35 @@ fn nonInteractive(
 /// Exit code reported for a command that fb terminated on Windows.
 const terminated_exit_code: windows.UINT = 1;
 
-const Delivery = enum { delivered, already_finished };
-
 /// Requests immediate termination of a `killTarget` without reaping the child.
 /// A process group or job takes the child's descendants with it.
-fn terminate(target: std.process.Child.Id) !Delivery {
+fn terminate(target: std.process.Child.Id) !void {
     if (builtin.os.tag != .windows) return sendSignal(target, .KILL);
 
     if (!job_api.TerminateJobObject(target, terminated_exit_code).toBool()) {
         return windows.unexpectedError(windows.GetLastError());
     }
-    return .delivered;
 }
 
 /// Passes a signal fb received on to an unbounded command. The terminal sends
 /// SIGINT to the command as well, and many tools abort their cleanup when they
 /// get a second one, so SIGINT is not sent again.
-fn forward(target: std.process.Child.Id, signal: interrupt.Signal) !Delivery {
+fn forward(target: std.process.Child.Id, signal: interrupt.Signal) !void {
     if (builtin.os.tag == .windows) unreachable; // Nothing is recorded there.
 
-    return switch (signal) {
-        .SIGINT => .delivered,
-        .SIGHUP => sendSignal(target, .HUP),
-        .SIGTERM => sendSignal(target, .TERM),
-    };
+    if (signal != .SIGINT) try sendSignal(target, signal.toPosix());
 }
 
-fn sendSignal(target: std.posix.pid_t, signal: std.posix.SIG) !Delivery {
+/// Signals a process or group; one that already ended is not an error.
+fn sendSignal(target: std.posix.pid_t, signal: std.posix.SIG) !void {
     std.posix.kill(target, signal) catch |err| switch (err) {
         // The child was reaped after exiting on its own.
-        error.ProcessNotFound => return .already_finished,
+        error.ProcessNotFound => {},
         // macOS reports this for a group whose processes have all exited but
         // are not all reaped. Elsewhere the command really cannot be signalled.
-        error.PermissionDenied => return if (builtin.os.tag == .macos) .already_finished else err,
+        error.PermissionDenied => if (builtin.os.tag != .macos) return err,
         else => return err,
     };
-    return .delivered;
 }
 
 const Job = ?windows.HANDLE;
@@ -501,7 +505,7 @@ test "a finished command does not wait for its timeout without spare CPUs" {
     try t.expect(status.duration.toSeconds() < 5);
 }
 
-test "terminating a reaped command reports that it already finished" {
+test "terminating a command that was already reaped succeeds" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 
     const t = std.testing;
@@ -516,5 +520,5 @@ test "terminating a reaped command reports that it already finished" {
     const target = child.killTarget().?;
     try t.expectEqual(3, (try child.wait(io)).code);
 
-    try t.expectEqual(.already_finished, try terminate(target));
+    try terminate(target);
 }

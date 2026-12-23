@@ -177,10 +177,7 @@ pub fn execute(
         try stderr.print(" size limit and the command was killed; raise {s} or pass --unlimited\n", .{limit.key});
     }
     if (status.interrupted) |signal| {
-        try stderr.print("fb received {s} and the command was {s}\n", .{
-            @tagName(signal),
-            if (parsed.timeout != null or max_size != null) "killed" else "stopped",
-        });
+        try stderr.print("command was stopped because fb received {s}\n", .{@tagName(signal)});
     }
 
     try (Output.Status{
@@ -195,16 +192,33 @@ pub fn execute(
     defer exit_on_signal.cancel(io);
 
     const output = try Output.read(io, arena, output_dir, output_path, parsed.stdout, parsed.stderr);
-    try output.writeReport(io, output_dir, parsed.style, stdout);
+    output.writeReport(io, output_dir, parsed.style, stdout) catch |err| {
+        if (status.interrupted == null) return err;
+    };
+
+    if (status.interrupted) |signal| {
+        // Ctrl-C or a closed terminal may also end whatever reads the report;
+        // the exit code still names the signal.
+        stdout.flush() catch {};
+        stderr.flush() catch {};
+        exit_on_signal.cancel(io);
+        exitForSignal(io, output_dir, signal);
+    }
 
     return status.code;
 }
 
-/// Removes the lock and exits once fb receives a signal; returns when canceled.
+/// Ends fb once it receives a signal; returns when canceled.
 fn exitOnSignal(io: std.Io, output_dir: std.Io.Dir) void {
-    const signal = interrupt.wait(io) orelse return;
+    interrupt.wait(io);
+    const signal = interrupt.take() orelse return;
     // The run may end at the same time and cancel this task.
     _ = io.swapCancelProtection(.blocked);
+    exitForSignal(io, output_dir, signal);
+}
+
+/// Removes the lock and exits with the code for the signal.
+fn exitForSignal(io: std.Io, output_dir: std.Io.Dir, signal: interrupt.Signal) noreturn {
     Lock.remove(io, output_dir) catch {};
     std.process.exit(signal.exitCode());
 }

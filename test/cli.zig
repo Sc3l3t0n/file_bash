@@ -56,6 +56,15 @@ const Sandbox = struct {
     environ: std.process.Environ.Map,
 
     fn init(arena: std.mem.Allocator) !Sandbox {
+        // A shell starts background jobs with SIGINT ignored, and fb would keep it so.
+        if (builtin.os.tag != .windows) for ([_]std.posix.SIG{ .HUP, .INT, .TERM }) |signal| {
+            std.posix.sigaction(signal, &.{
+                .handler = .{ .handler = std.posix.SIG.DFL },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            }, null);
+        };
+
         var tmp = t.tmpDir(.{});
         errdefer tmp.cleanup();
 
@@ -480,8 +489,8 @@ test "stopping fb stops its command" {
     var sandbox = try Sandbox.init(arena_state.allocator());
     defer sandbox.deinit();
 
-    var child = try sandbox.spawn(&.{ "-n", "stopped", fixture ++ " --out started --sleep 2 --out late" });
     const stdout_path = try sandbox.runPath("stopped", "stdout");
+    var child = try sandbox.spawn(&.{ "-n", "stopped", fixture ++ " --out started --sleep 2 --out late" });
     sandbox.waitForPrefix(stdout_path, "started") catch |err| {
         child.kill(io);
         return err;
@@ -523,16 +532,17 @@ test "a signal to fb kills the command and saves 128 plus the signal" {
         .{ .signal = .TERM, .name = "SIGTERM", .code = 143 },
     };
     for (cases) |case| {
+        const stdout_path = try sandbox.runPath(case.name, "stdout");
         // The second command keeps the shell from replacing itself with the fixture.
         var child = try sandbox.spawn(&.{ "-n", case.name, fixture ++ " --out started --sleep 2 --out late; exit 3" });
         defer child.kill(io);
-        try sandbox.waitForPrefix(try sandbox.runPath(case.name, "stdout"), "started\n");
+        try sandbox.waitForPrefix(stdout_path, "started\n");
         try std.posix.kill(child.id.?, case.signal);
 
         const result = try sandbox.finish(&child);
         try t.expectEqual(case.code, result.code);
         try t.expectEqualStrings(
-            try std.fmt.allocPrint(sandbox.arena, "fb received {s} and the command was killed\n", .{case.name}),
+            try std.fmt.allocPrint(sandbox.arena, "command was stopped because fb received {s}\n", .{case.name}),
             result.stderr,
         );
         const printed, const report = try sandbox.json(&.{ "print", "--json", case.name });
@@ -549,6 +559,45 @@ test "a signal to fb kills the command and saves 128 plus the signal" {
     }
 }
 
+test "a signal right before the command finishes still decides the status" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    // The sleep ends fb's first look for a signal before the command sends one.
+    const result, const report = try sandbox.json(&.{ "--json", "-n", "late", "sleep 0.03; kill -TERM $PPID; exit 7" });
+    try t.expectEqual(143, result.code);
+    try t.expectEqual(143, report.exit_code);
+    const printed = try sandbox.fb(&.{ "print", "late" });
+    try t.expectEqual(143, printed.code);
+}
+
+test "a signal sets the exit code when nothing reads the report anymore" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    var sandbox = try Sandbox.init(arena_state.allocator());
+    defer sandbox.deinit();
+
+    const stdout_path = try sandbox.runPath("closed", "stdout");
+    var child = try sandbox.spawn(&.{ "-n", "closed", fixture ++ " --out started --hang" });
+    defer child.kill(io);
+    try sandbox.waitForPrefix(stdout_path, "started\n");
+    child.stdout.?.close(io);
+    child.stdout = null;
+    child.stderr.?.close(io);
+    child.stderr = null;
+    try std.posix.kill(child.id.?, .INT);
+
+    try t.expectEqual(std.process.Child.Term{ .exited = 130 }, try child.wait(io));
+    const rerun = try sandbox.fb(&.{ "-n", "closed", fixture ++ " --out again" });
+    try t.expectEqual(0, rerun.code);
+}
+
 test "a signal ignored when fb started stays ignored" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 
@@ -557,6 +606,7 @@ test "a signal ignored when fb started stays ignored" {
     var sandbox = try Sandbox.init(arena_state.allocator());
     defer sandbox.deinit();
 
+    const stdout_path = try sandbox.runPath("nohup", "stdout");
     var previous: std.posix.Sigaction = undefined;
     std.posix.sigaction(.HUP, &.{
         .handler = .{ .handler = std.posix.SIG.IGN },
@@ -568,7 +618,6 @@ test "a signal ignored when fb started stays ignored" {
         break :child try sandbox.spawn(&.{ "-n", "nohup", fixture ++ " --out started --sleep 1 --out done" });
     };
     defer child.kill(io);
-    const stdout_path = try sandbox.runPath("nohup", "stdout");
     try sandbox.waitForPrefix(stdout_path, "started\n");
     try std.posix.kill(child.id.?, .HUP);
 
@@ -599,9 +648,9 @@ test "an unlimited command ends itself after a signal to fb" {
         .{ .name = "forwarded", .signal = .TERM, .to_group = false, .code = 143 },
     };
     for (cases) |case| {
+        const stdout_path = try sandbox.runPath(case.name, "stdout");
         var child = try sandbox.spawnGroup(&.{ "-u", "-n", case.name, source }, 0);
         defer child.kill(io);
-        const stdout_path = try sandbox.runPath(case.name, "stdout");
         try sandbox.waitForPrefix(stdout_path, "started\n");
         try std.posix.kill(if (case.to_group) -child.id.? else child.id.?, case.signal);
 
@@ -623,11 +672,12 @@ test "a signal ends fb while its report waits for a reader" {
     var sandbox = try Sandbox.init(arena_state.allocator());
     defer sandbox.deinit();
 
+    const stdout_path = try sandbox.runPath("unread", "stdout");
     // The excerpt is larger than a pipe holds, and nothing reads it before the signal.
     var child = try sandbox.spawn(&.{ "-n", "unread", "--tail", "1", fixture ++ " --out-bytes 1000000 --exit 5" });
     defer child.kill(io);
-    try sandbox.waitForPrefix(try sandbox.runPath("unread", "status"), "");
-    try io.sleep(.fromMilliseconds(200), .awake);
+    try sandbox.waitForPrefix(stdout_path, "x");
+    try io.sleep(.fromMilliseconds(500), .awake);
     try std.posix.kill(child.id.?, .TERM);
 
     const term = try child.wait(io);

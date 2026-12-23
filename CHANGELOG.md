@@ -30,7 +30,7 @@ All notable changes to this project are documented here. The format follows
   with that code. Signals ignored when `fb` starts, as under `nohup`, stay
   ignored.
 - On Windows, a command with a timeout or size limit no longer keeps running
-  after `fb` is terminated.
+  after `fb` is terminated. The run's lock still remains there.
 
 ## [0.2.1] - 2026-12-13
 
