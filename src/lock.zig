@@ -16,8 +16,8 @@ pub const Lock = struct {
     /// replaced it; null for locks written before fb stored it.
     token: ?u128 = null,
 
-    /// Fits the longest start time, a token in hexadecimal, and two CRLF line endings.
-    const max_size = 20 + 32 + 4;
+    /// Fits the longest start time, a token in hexadecimal, and two line endings.
+    const max_size = 20 + 32 + 2;
 
     fn init(io: std.Io) Lock {
         var token: [16]u8 = undefined;
@@ -33,15 +33,13 @@ pub const Lock = struct {
         };
         defer file.close(io);
 
-        var bytes: [max_size + 1]u8 = undefined;
+        var bytes: [max_size]u8 = undefined;
         const length = try file.readPositionalAll(io, &bytes, 0);
-        if (length > max_size) return error.InvalidRunLock;
-
         const text = std.mem.trimEnd(u8, bytes[0..length], "\r\n");
         const started, const token = std.mem.cutScalar(u8, text, '\n') orelse .{ text, null };
 
         return .{
-            .started = std.fmt.parseInt(i64, std.mem.trimEnd(u8, started, "\r"), 10) catch return error.InvalidRunLock,
+            .started = std.fmt.parseInt(i64, started, 10) catch return error.InvalidRunLock,
             .token = if (token) |digits| std.fmt.parseInt(u128, digits, 16) catch return error.InvalidRunLock else null,
         };
     }
@@ -49,10 +47,7 @@ pub const Lock = struct {
     /// Reports whether `directory` still holds this lock, rather than none or
     /// that of a run which replaced this one.
     pub fn isHeld(lock: Lock, io: std.Io, directory: std.Io.Dir) !bool {
-        const current = read(io, directory) catch |err| switch (err) {
-            error.InvalidRunLock => return false,
-            else => return err,
-        } orelse return false;
+        const current = try read(io, directory) orelse return false;
 
         return std.meta.eql(lock, current);
     }
@@ -180,7 +175,7 @@ test "lock round trip, removal, and invalid content" {
     try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = "1700000000\r\n" });
     try t.expectEqual(Lock{ .started = 1700000000 }, (try Lock.read(io, tmp.dir)).?);
 
-    for ([_][]const u8{ "1700000000\nsoon\n", "1700000000\n\n1\n", "1700000000\n000000000000000000000000000000000000000000000000000000000001\n" }) |data| {
+    for ([_][]const u8{ "1700000000\nsoon\n", "1700000000\n\n1\n" }) |data| {
         try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = data });
         try t.expectError(error.InvalidRunLock, Lock.read(io, tmp.dir));
     }

@@ -474,7 +474,8 @@ test "a run replaced with --overwrite leaves the new run's lock and status alone
 
     // The replaced run ends once while the new run is still running and once
     // after it has finished.
-    for ([_][]const u8{ "running", "finished" }) |name| {
+    for ([_]bool{ false, true }) |new_first| {
+        const name = if (new_first) "finished" else "running";
         const old_release = try std.fmt.allocPrint(sandbox.arena, "{s}-old", .{name});
         const new_release = try std.fmt.allocPrint(sandbox.arena, "{s}-new", .{name});
         const old_command = try std.fmt.allocPrint(sandbox.arena, fixture ++ " --out old --await {s} --exit 3", .{old_release});
@@ -488,7 +489,6 @@ test "a run replaced with --overwrite leaves the new run's lock and status alone
         const started = try sandbox.awaitOutput(name, "new\n");
         const lock_path = try std.fs.path.join(sandbox.arena, &.{ started.directory(), "lock" });
 
-        const new_first = std.mem.eql(u8, name, "finished");
         if (new_first) {
             try sandbox.release(new_release);
             try t.expectEqual(9, (try sandbox.finish(&new)).code);
@@ -525,12 +525,10 @@ test "the command's exit code survives a report that cannot be printed" {
     defer sandbox.deinit();
 
     // One report fits fb's output buffer; the excerpt makes the other exceed it.
-    for ([_][]const u8{ "0", "1" }, [_][]const u8{ "short", "long" }) |lines, name| {
+    for ([_]bool{ false, true }) |with_excerpt| {
+        const name = if (with_excerpt) "long" else "short";
         const command = try std.fmt.allocPrint(sandbox.arena, fixture ++ " --out ready --await {s} --out-bytes 8192 --exit 5", .{name});
-        var child = try sandbox.spawn(if (std.mem.eql(u8, lines, "0"))
-            &.{ "-n", name, command }
-        else
-            &.{ "-n", name, "--tail", lines, command });
+        var child = try sandbox.spawn(if (with_excerpt) &.{ "-n", name, "--tail", "1", command } else &.{ "-n", name, command });
         defer child.kill(io);
         _ = try sandbox.awaitOutput(name, "ready\n");
 

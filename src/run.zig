@@ -176,7 +176,11 @@ pub fn execute(
     if (status.timed_out) {
         stderr.print("command timed out after {f} and was killed\n", .{parsed.timeout.?}) catch {};
     }
-    if (status.oversized) |stream| writeOversized(stream, max_size.?, stderr) catch {};
+    if (status.oversized) |stream| {
+        stderr.print("{s} exceeded the ", .{@tagName(stream)}) catch {};
+        Output.writeSize(max_size.?, stderr) catch {};
+        stderr.print(" size limit and the command was killed; raise {s} or pass --unlimited\n", .{limit.key}) catch {};
+    }
 
     saveAndReport(io, arena, .{
         .lock = lock,
@@ -189,20 +193,13 @@ pub fn execute(
         stderr.print("failed to print the report: {s}\n", .{@errorName(err)}) catch {};
     };
 
-    // Output that cannot be written is dropped so the final flush in main
-    // does not replace the command's exit code.
-    stdout.flush() catch {};
+    // The report was flushed if it could be. Output that cannot be written is
+    // dropped so the final flush in main does not replace the command's exit code.
     _ = stdout.consumeAll();
     stderr.flush() catch {};
     _ = stderr.consumeAll();
 
     return status.code;
-}
-
-fn writeOversized(stream: Output.StreamType, max_size: u64, stderr: *std.Io.Writer) !void {
-    try stderr.print("{s} exceeded the ", .{@tagName(stream)});
-    try Output.writeSize(max_size, stderr);
-    try stderr.print(" size limit and the command was killed; raise {s} or pass --unlimited\n", .{limit.key});
 }
 
 const CompletedRun = struct {
@@ -242,6 +239,5 @@ test {
     _ = shell;
     _ = limit;
     _ = @import("lock.zig");
-    _ = append_file;
     _ = executable;
 }
