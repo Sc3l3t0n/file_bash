@@ -37,10 +37,10 @@ The selected shell must be available on `PATH`.
 ## Output size limit
 
 `run` measures the `stdout` and `stderr` files every 20 ms while the command
-runs. If either file exceeds the limit, the command is killed, the run reports
-which stream grew too large, and `fb` exits with 153, matching a shell's report
-of `SIGXFSZ`. This stops a looping command from filling the disk before a
-timeout fires. Output written before the kill stays in the files.
+runs. If either file exceeds the limit, the command is killed,
+the run reports which stream grew too large, and `fb` exits with 153, matching
+a shell's report of `SIGXFSZ`. This stops a looping command from filling the
+disk before a timeout fires. Output written before the kill stays in the files.
 
 The default limit is 256M per file. Set `FILE_BASH_MAX_SIZE` to change it:
 
