@@ -22,17 +22,13 @@ pub const Signal = enum(u5) {
     pub fn toPosix(signal: Signal) posix.SIG {
         return @fromBackingInt(@backingInt(signal));
     }
-
-    fn mask(signal: Signal) u32 {
-        return @as(u32, 1) << @backingInt(signal);
-    }
 };
 
 /// How often `wait` looks for a recorded signal.
 const poll_interval: std.Io.Duration = .fromMilliseconds(20);
 
-/// One bit per signal received and not yet returned by `take`.
-var received: std.atomic.Value(u32) = .init(0);
+/// Number of the last signal received and not yet returned by `take`; zero for none.
+var received: std.atomic.Value(u8) = .init(0);
 
 /// Records signals from now on instead of letting them end fb. A signal that
 /// was ignored when fb started, as under `nohup`, stays ignored. Commands
@@ -53,12 +49,9 @@ pub fn wait(io: std.Io) void {
     while (received.load(.monotonic) == 0) io.sleep(poll_interval, .awake) catch return;
 }
 
-/// Removes and returns a recorded signal.
+/// Removes and returns the recorded signal.
 pub fn take() ?Signal {
-    for (std.enums.values(Signal)) |signal| {
-        if (received.fetchAnd(~signal.mask(), .monotonic) & signal.mask() != 0) return signal;
-    }
-    return null;
+    return std.enums.fromInt(Signal, received.swap(0, .monotonic));
 }
 
 fn setHandler(handler: ?posix.Sigaction.handler_fn) void {
@@ -76,5 +69,5 @@ fn setHandler(handler: ?posix.Sigaction.handler_fn) void {
 }
 
 fn record(signal: posix.SIG) callconv(.c) void {
-    _ = received.fetchOr(@as(Signal, @fromBackingInt(@intCast(@backingInt(signal)))).mask(), .monotonic);
+    received.store(@intCast(@backingInt(signal)), .monotonic);
 }
